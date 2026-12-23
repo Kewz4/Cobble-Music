@@ -222,8 +222,12 @@ internal static class JvmSettingsTests
         Equal(false, validationMerge.AddedTokens.Contains(JvmPolicy.GcLogToken), "Validation -Xlog:gc:file= means no second gc log");
         Equal("-XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:G1ReservePercent=15 -XX:+UseStringDeduplication",
             string.Join(' ', validationMerge.AddedTokens), "Validation gets the GC group");
-        Equal(false, validationMerge.MemoryMissing, "Validation heap 10000 meets the 32 GB floor");
-        Equal(false, validationMerge.WriteMemory, "memory keys untouched when not deficient");
+        Equal(true, validationMerge.MemoryMissing, "policy 2: Validation heap 10000 is under the 24 GB and up floor of 12288");
+        Equal(true, validationMerge.WriteMemory, "policy 2: memory is written for Validation");
+        Equal(12288, validationMerge.TargetMaxMiB, "policy 2: Validation raised to 12288");
+        JvmMergeResult validationSmallPc = JvmMerge.Compute(validation, JvmPolicy.DesiredFor(12 * GiB), 12 * GiB);
+        Equal(false, validationSmallPc.MemoryMissing, "Validation heap 10000 meets the 12 GB class floor of 8192");
+        Equal(false, validationSmallPc.WriteMemory, "memory keys untouched when not deficient");
 
         JvmMergeResult xmx = JvmMerge.Compute(Effective(4096, "-Xmx16G"), desired, 32 * GiB);
         Equal(true, xmx.MemoryMissing, "real heap 4096 is below the floor although JvmArgs says -Xmx16G");
@@ -243,7 +247,7 @@ internal static class JvmSettingsTests
         Equal("-Dglobal=\"a b\" -XX:+AlwaysPreTouch " + AllFlags, seed.NewJvmArgs, "seeded from the global JvmArgs, verbatim");
         Equal(true, seed.EncodedEdits().Any(edit => edit.Key == "OverrideJavaArgs" && edit.Value == "true"), "OverrideJavaArgs=true written");
         Equal(true, seed.Warnings.Any(warning => warning.Contains("AlwaysPreTouch", StringComparison.Ordinal)), "AlwaysPreTouch warning");
-        Equal(10000, seed.TargetMaxMiB, "bedrock memory raised to the floor");
+        Equal(12288, seed.TargetMaxMiB, "bedrock memory raised to the floor");
         Equal("OverrideMemory,MinMemAlloc,MaxMemAlloc,OverrideJavaArgs,JvmArgs",
             string.Join(',', seed.EncodedEdits().Select(edit => edit.Key)), "exactly the five keys, memory first");
 
@@ -251,7 +255,7 @@ internal static class JvmSettingsTests
         Equal("-Da=b\t " + AllFlags, tabbed.NewJvmArgs, "only trailing spaces are trimmed (a tab belongs to the token)");
         Throws<PrismIniUnsupportedException>(() => JvmMerge.Compute(Effective(10000, "-Dx=\"open"), desired, 32 * GiB));
 
-        JvmMergeResult complete = JvmMerge.Compute(Effective(10000, AllFlags), desired, 32 * GiB);
+        JvmMergeResult complete = JvmMerge.Compute(Effective(12288, AllFlags), desired, 32 * GiB);
         Equal(false, complete.IsMissing, "nothing missing once every key is present");
         Equal(0, complete.EncodedEdits().Count, "no edits when nothing is missing");
 
@@ -279,8 +283,8 @@ internal static class JvmSettingsTests
     {
         (ulong MiBs, int Max, int Min)[] table =
         [
-            (8192, 0, 0), (11263, 0, 0), (11264, 7168, 3584), (16384, 7168, 3584), (19455, 7168, 3584), (19456, 8192, 4096),
-            (27647, 8192, 4096), (27648, 10000, 4096), (32768, 10000, 4096), (44031, 10000, 4096), (44032, 12288, 4096), (131072, 12288, 4096)
+            (8192, 0, 0), (11263, 0, 0), (11264, 8192, 4096), (12288, 8192, 4096), (15359, 8192, 4096), (15360, 10240, 4096),
+            (16384, 10240, 4096), (24575, 10240, 4096), (24576, 12288, 4096), (32768, 12288, 4096), (131072, 12288, 4096)
         ];
         foreach ((ulong mibs, int max, int min) in table)
         {
@@ -289,8 +293,12 @@ internal static class JvmSettingsTests
             Equal(min, tier.MinMemAllocMiB, $"tier Min at {mibs} MiB");
         }
         Equal(true, JvmPolicy.TierFor(11 * GiB - 1).IsBelowMinimum, "one byte under 11 GiB is below minimum");
-        Equal(7168, JvmPolicy.TierFor(11 * GiB).MaxMemAllocMiB, "exactly 11 GiB is the 16 GB class");
-        Equal(1, JvmPolicy.PolicyVersion, "policyVersion 1");
+        Equal(8192, JvmPolicy.TierFor(11 * GiB).MaxMemAllocMiB, "exactly 11 GiB is the 12 GB class");
+        Equal(true, JvmPolicy.TierFor(12 * GiB).LowMemory, "the 12 GB class is low on memory (the player is told)");
+        Equal(false, JvmPolicy.TierFor(16 * GiB).LowMemory, "a 16 GB PC is not low on memory");
+        Equal(false, JvmPolicy.TierFor(8 * GiB).LowMemory, "below the minimum is its own message, not the low-memory one");
+        Equal(10240, JvmPolicy.TierFor(15872UL * MiB).MaxMemAllocMiB, "a 16 GB PC reporting 15.5 GiB gets 10240");
+        Equal(2, JvmPolicy.PolicyVersion, "policyVersion 2");
     }
 
     // ---- 7. INST_JAVA_ARGS cross-check ---------------------------------------------------------------------------------------
@@ -390,7 +398,8 @@ internal static class JvmSettingsTests
     private static void TestCfgEditsOnRealFiles(string root)
     {
         Directory.CreateDirectory(root);
-        JvmDesiredState desired = JvmPolicy.DesiredFor(32 * GiB);
+        // Policy 2: the 12 GB class floor (8192), which these real instances meet, keeps this test about the edit format.
+        JvmDesiredState desired = JvmPolicy.DesiredFor(12 * GiB);
         PrismIniDocument global = PrismIniDocument.Parse(Fixture("prismlauncher.cfg"));
         string encodedFlags = "\"" + AllFlags + "\"";
 
@@ -401,6 +410,8 @@ internal static class JvmSettingsTests
             .Replace("\r\nOverrideJavaArgs=false\r\n", "\r\nOverrideJavaArgs=true\r\n", StringComparison.Ordinal)
             .Replace("\r\nJvmArgs=\r\n", "\r\nJvmArgs=" + encodedFlags + "\r\n", StringComparison.Ordinal);
         Equal(expectedKewz, Encoding.UTF8.GetString(kewzEdited), "1.21.1: only OverrideJavaArgs and JvmArgs lines change");
+        string kewzAt32 = Encoding.UTF8.GetString(Edit(kewzBytes, global, JvmPolicy.DesiredFor(32 * GiB)));
+        Equal(true, kewzAt32.Contains("\r\nMaxMemAlloc=12288\r\n", StringComparison.Ordinal), "policy 2 on a 32 GB PC: 10096 raised to 12288");
 
         // 1.21.1(1): no JvmArgs key; it is inserted before the blank line that ends [General].
         byte[] otherBytes = Fixture("instance-1.21.1(1).cfg");
@@ -414,7 +425,7 @@ internal static class JvmSettingsTests
         string expectedBedrock = Encoding.UTF8.GetString(bedrockBytes)
             .Replace("\r\nOverrideMemory=false\r\n", "\r\nOverrideMemory=true\r\n", StringComparison.Ordinal)
             .Replace("\r\nMinMemAlloc=512\r\n", "\r\nMinMemAlloc=4096\r\n", StringComparison.Ordinal)
-            .Replace("\r\nMaxMemAlloc=4096\r\n", "\r\nMaxMemAlloc=10000\r\n", StringComparison.Ordinal)
+            .Replace("\r\nMaxMemAlloc=4096\r\n", "\r\nMaxMemAlloc=8192\r\n", StringComparison.Ordinal)
             .Replace("\r\nOverrideJavaArgs=false\r\n", "\r\nOverrideJavaArgs=true\r\n", StringComparison.Ordinal)
             .Replace("\r\nJvmArgs=\r\n", "\r\nJvmArgs=" + encodedFlags + "\r\n", StringComparison.Ordinal);
         Equal(expectedBedrock, Encoding.UTF8.GetString(Edit(bedrockBytes, global, desired)), "bedrock: the five keys, nothing else");
@@ -471,7 +482,7 @@ internal static class JvmSettingsTests
         Equal(JvmPreLaunchOutcome.RestartStarted, outcome, "missing flags, all guards pass: restart");
         Equal(1, rig.System.FailPreLaunchCalls, "the launch was stopped once");
         Equal(JvmSettingsText.Restarting, progress.Messages.LastOrDefault(), "card: restarting text");
-        JvmSettingsMarker marker = JvmSettingsMarkerStore.Load(rig.LocalData, 1);
+        JvmSettingsMarker marker = JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion);
         Equal(JvmMarkerState.Restarting, marker.State, "marker restarting");
         Equal(1, marker.Attempts, "attempt counted");
         JvmSettingsPlan plan = JvmSettingsPlan.Deserialize(File.ReadAllBytes(JvmSettingsPlan.PathFor(rig.LocalData)));
@@ -479,23 +490,23 @@ internal static class JvmSettingsTests
         Equal(rig.PrismExe, plan.PrismExePath, "plan exe is the verified Prism image");
         Equal(rig.Prism.StartUtc, plan.Prism.ToIdentity().StartUtc, "plan keeps Prism's creation time");
         Equal(200, plan.PowerShell!.Pid, "plan names the pre-launch PowerShell");
-        Equal(10000, plan.XmxFloorMiB, "plan carries D");
+        Equal(12288, plan.XmxFloorMiB, "plan carries D");
 
         // The helper takes over (same fake world), edits and relaunches.
         rig.EndPreLaunch();
         JvmHelperOutcome helper = new JvmSettingsHelper(rig.System, rig.Log.Add, null).RunActivePhase(plan);
         Equal(JvmHelperOutcome.Relaunched, helper, "helper relaunched Prism");
-        Equal(JvmMarkerState.Relaunched, JvmSettingsMarkerStore.Load(rig.LocalData, 1).State, "marker relaunched");
+        Equal(JvmMarkerState.Relaunched, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion).State, "marker relaunched");
 
         // The relaunched Prism runs the pre-launch again: nothing missing, marker verified, no second restart.
         rig.StartNewPrism();
         JvmPreLaunchOutcome second = new JvmSettingsCoordinator(rig.System, rig.Log.Add, null).Evaluate(rig.Paths);
         Equal(JvmPreLaunchOutcome.NothingMissing, second, "after the restart nothing is missing");
-        Equal(JvmMarkerState.Verified, JvmSettingsMarkerStore.Load(rig.LocalData, 1).State, "marker verified");
+        Equal(JvmMarkerState.Verified, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion).State, "marker verified");
         Equal(1, rig.System.FailPreLaunchCalls, "no second abort");
 
         // If something reverted the settings after a relaunch, the marker fails and no further restart happens.
-        JvmSettingsMarker relaunched = JvmSettingsMarkerStore.Load(rig.LocalData, 1);
+        JvmSettingsMarker relaunched = JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion);
         relaunched.State = JvmMarkerState.Relaunched;
         JvmSettingsMarkerStore.Save(rig.LocalData, relaunched, rig.System.UtcNow);
         File.WriteAllBytes(rig.InstanceCfg, Fixture("instance-1.21.1(1).cfg"));
@@ -503,7 +514,7 @@ internal static class JvmSettingsTests
         var failedProgress = new RecordingProgress();
         Equal(JvmPreLaunchOutcome.LoopGuardStopped, new JvmSettingsCoordinator(rig.System, rig.Log.Add, failedProgress).Evaluate(rig.Paths),
             "relaunched + still missing: stopped");
-        Equal(JvmMarkerState.Failed, JvmSettingsMarkerStore.Load(rig.LocalData, 1).State, "marker failed");
+        Equal(JvmMarkerState.Failed, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion).State, "marker failed");
         Equal(JvmSettingsText.CouldNotApply, failedProgress.Messages.LastOrDefault(), "card: could-not-apply text");
         Equal(1, rig.System.FailPreLaunchCalls, "still no second abort");
     }
@@ -516,12 +527,21 @@ internal static class JvmSettingsTests
         var progress = new RecordingProgress();
         Equal(JvmPreLaunchOutcome.Deferred, new JvmSettingsCoordinator(game.System, game.Log.Add, progress).Evaluate(game.Paths), "game running: deferred");
         Equal(JvmSettingsText.Deferred, progress.Messages.LastOrDefault(), "card: deferred text");
-        Equal(0, JvmSettingsMarkerStore.Load(game.LocalData, 1).Attempts, "deferral counts no attempt");
+        Equal(0, JvmSettingsMarkerStore.Load(game.LocalData, JvmPolicy.PolicyVersion).Attempts, "deferral counts no attempt");
         Equal(0, game.System.FailPreLaunchCalls, "deferral never stops the launch");
 
         Rig small = Rig.Create(Path.Combine(root, "small"), "instance-1.21.1.cfg", "kewz");
         small.System.TotalPhys = 8 * GiB;
-        Equal(JvmPreLaunchOutcome.Deferred, new JvmSettingsCoordinator(small.System, small.Log.Add, null).Evaluate(small.Paths), "below pack minimum: deferred");
+        var smallProgress = new RecordingProgress();
+        Equal(JvmPreLaunchOutcome.Deferred, new JvmSettingsCoordinator(small.System, small.Log.Add, smallProgress).Evaluate(small.Paths), "below pack minimum: deferred");
+        Equal(true, smallProgress.Messages.Contains(JvmSettingsText.BelowMinimum), "policy 2: below the minimum, the plain card says the pack needs 16 GB");
+        Equal(false, smallProgress.Messages.Contains(JvmSettingsText.Deferred), "policy 2: no 'later launch' card where memory is never changed");
+
+        Rig low = Rig.Create(Path.Combine(root, "low"), "instance-1.21.1.cfg", "kewz");
+        low.System.TotalPhys = 12 * GiB;
+        var lowProgress = new RecordingProgress();
+        new JvmSettingsCoordinator(low.System, low.Log.Add, lowProgress).Evaluate(low.Paths);
+        Equal(true, lowProgress.Messages.Contains(JvmSettingsText.LowMemory), "policy 2: the 12 GB class gets the low-memory card");
 
         Rig reopened = Rig.Create(Path.Combine(root, "second-prism"), "instance-1.21.1.cfg", "kewz");
         reopened.System.ExtraImageProcesses.Add(new ProcessIdentity(150, reopened.Prism.StartUtc, reopened.PrismExe));
@@ -562,7 +582,7 @@ internal static class JvmSettingsTests
         Rig recent = Rig.Create(Path.Combine(root, "recent"), "instance-1.21.1.cfg", "kewz");
         JvmSettingsMarkerStore.Save(recent.LocalData, new JvmSettingsMarker
         {
-            PolicyVersion = 1, State = JvmMarkerState.Aborted, Attempts = 1, LastAttemptUtc = recent.System.UtcNow.AddMinutes(-3)
+            PolicyVersion = JvmPolicy.PolicyVersion, State = JvmMarkerState.Aborted, Attempts = 1, LastAttemptUtc = recent.System.UtcNow.AddMinutes(-3)
         }, recent.System.UtcNow);
         var recentProgress = new RecordingProgress();
         Equal(JvmPreLaunchOutcome.LoopGuardStopped, new JvmSettingsCoordinator(recent.System, recent.Log.Add, recentProgress).Evaluate(recent.Paths), "recent attempt: stopped");
@@ -574,14 +594,14 @@ internal static class JvmSettingsTests
         DateTime before = silent.System.UtcNow;
         Equal(JvmPreLaunchOutcome.HelperDidNotStart, new JvmSettingsCoordinator(silent.System, silent.Log.Add, null).Evaluate(silent.Paths), "helper silent: continue");
         Equal(true, silent.System.UtcNow - before >= TimeSpan.FromSeconds(10), "waited the full 10 s");
-        Equal(JvmMarkerState.AbortedHelper, JvmSettingsMarkerStore.Load(silent.LocalData, 1).State, "marker aborted-helper");
+        Equal(JvmMarkerState.AbortedHelper, JvmSettingsMarkerStore.Load(silent.LocalData, JvmPolicy.PolicyVersion).State, "marker aborted-helper");
         Equal(0, silent.System.FailPreLaunchCalls, "no abort without a confirmed helper");
 
         // The launch cannot be stopped: the marker cancels the helper.
         Rig stuck = Rig.Create(Path.Combine(root, "abort-failed"), "instance-1.21.1.cfg", "kewz");
         stuck.System.FailPreLaunchResult = false;
         Equal(JvmPreLaunchOutcome.AbortFailed, new JvmSettingsCoordinator(stuck.System, stuck.Log.Add, null).Evaluate(stuck.Paths), "abort failed");
-        Equal(JvmMarkerState.Aborted, JvmSettingsMarkerStore.Load(stuck.LocalData, 1).State, "marker aborted cancels the helper");
+        Equal(JvmMarkerState.Aborted, JvmSettingsMarkerStore.Load(stuck.LocalData, JvmPolicy.PolicyVersion).State, "marker aborted cancels the helper");
 
         // Case (b): Prism runs the updater directly; our own process is Prism's only allowed child.
         Rig direct = Rig.Create(Path.Combine(root, "direct"), "instance-1.21.1.cfg", "kewz", withPowerShell: false);
@@ -622,11 +642,11 @@ internal static class JvmSettingsTests
         Rejects(copy => copy.Updater = copy.Updater with { ImagePath = @"C:\other\CobbleMusicUpdater.exe" }, "an updater that is not this exe");
         Rejects(copy => copy.InstanceId = "other", "an instance id that is not the folder name");
         Rejects(copy => copy.DataDirectory = root, "a different data folder");
-        Rejects(copy => copy.PolicyVersion = 2, "another policy version");
+        Rejects(copy => copy.PolicyVersion = JvmPolicy.PolicyVersion + 1, "another policy version");
         Equal(true, helper.Validate(plan, Path.Combine(root, "elsewhere", JvmSettingsPlan.FileName)) is not null, "rejects a plan outside the local data folder");
 
         // The updater cancelled (aborted-helper): the helper changes nothing.
-        JvmSettingsMarker marker = JvmSettingsMarkerStore.Load(rig.LocalData, 1);
+        JvmSettingsMarker marker = JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion);
         marker.State = JvmMarkerState.AbortedHelper;
         JvmSettingsMarkerStore.Save(rig.LocalData, marker, rig.System.UtcNow);
         rig.EndPreLaunch();
@@ -665,7 +685,7 @@ internal static class JvmSettingsTests
         Equal(rig.PrismDir, rig.System.Relaunches[0].WorkingDirectory, "relaunch working directory is Prism's folder");
         string edited = File.ReadAllText(rig.InstanceCfg);
         Equal(true, edited.Contains("totalTimePlayed=2300", StringComparison.Ordinal), "Prism's own close-time write is kept");
-        Equal(true, edited.Contains("\r\nMaxMemAlloc=10000\r\n", StringComparison.Ordinal) && edited.Contains("\r\nOverrideMemory=true\r\n", StringComparison.Ordinal),
+        Equal(true, edited.Contains("\r\nMaxMemAlloc=12288\r\n", StringComparison.Ordinal) && edited.Contains("\r\nOverrideMemory=true\r\n", StringComparison.Ordinal),
             "memory applied");
         Equal(true, edited.Contains("\r\nJvmArgs=\"" + AllFlags + "\"\r\n", StringComparison.Ordinal), "flags applied");
         Equal(1, Directory.GetFiles(rig.InstanceDir, "instance.cfg.cobble-music-jvm-*.bak").Length, "one backup");
@@ -699,13 +719,13 @@ internal static class JvmSettingsTests
         Equal(0, rig.System.PostCloseCalls, "Prism is never closed while a game runs");
         Equal(0, rig.System.Terminated.Count, "never forced while a game runs");
         Equal(JvmSettingsText.NextPrismStart, progress.Messages.LastOrDefault(), "card: next time you start Prism");
-        Equal(JvmMarkerState.WaitingForPrismExit, JvmSettingsMarkerStore.Load(rig.LocalData, 1).State, "marker waiting");
+        Equal(JvmMarkerState.WaitingForPrismExit, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion).State, "marker waiting");
         byte[] before = File.ReadAllBytes(rig.InstanceCfg);
         rig.System.ExitOnLongWait = true;
         Equal(JvmHelperOutcome.Applied, new JvmSettingsHelper(rig.System, rig.Log.Add, null).FinishAfterPrismExit(plan), "applied after Prism exited");
         Equal(0, rig.System.Relaunches.Count, "fallback F never relaunches");
         Equal(false, before.AsSpan().SequenceEqual(File.ReadAllBytes(rig.InstanceCfg)), "instance.cfg edited");
-        Equal(JvmMarkerState.Applied, JvmSettingsMarkerStore.Load(rig.LocalData, 1).State, "marker applied");
+        Equal(JvmMarkerState.Applied, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion).State, "marker applied");
 
         // The player reopens Prism before the edit: nothing is written.
         Rig reopen = Rig.Create(Path.Combine(root, "reopened"), "instance-1.21.1.cfg", "kewz");
@@ -718,7 +738,7 @@ internal static class JvmSettingsTests
         Equal(JvmHelperOutcome.AbortedPrismReopened, new JvmSettingsHelper(reopen.System, reopen.Log.Add, reopenProgress).RunActivePhase(reopenPlan), "reopened: stop");
         Equal(true, untouched.AsSpan().SequenceEqual(File.ReadAllBytes(reopen.InstanceCfg)), "reopened: instance.cfg untouched");
         Equal(0, reopen.System.Relaunches.Count, "reopened: no relaunch");
-        Equal(JvmMarkerState.AbortedPrismReopened, JvmSettingsMarkerStore.Load(reopen.LocalData, 1).State, "marker aborted-prism-reopened");
+        Equal(JvmMarkerState.AbortedPrismReopened, JvmSettingsMarkerStore.Load(reopen.LocalData, JvmPolicy.PolicyVersion).State, "marker aborted-prism-reopened");
         Equal(JvmSettingsText.PrismReopened, reopenProgress.Messages.LastOrDefault(), "card: press Play again");
     }
 
@@ -747,7 +767,7 @@ internal static class JvmSettingsTests
         Equal(0, locked.System.Terminated.Count, "never terminated while a .cfg.lock exists");
         Equal(true, before.AsSpan().SequenceEqual(File.ReadAllBytes(locked.InstanceCfg)), "instance.cfg untouched");
         Equal(JvmSettingsText.PressPlayAgain, progress.Messages.LastOrDefault(), "card: press Play again");
-        Equal(JvmMarkerState.Aborted, JvmSettingsMarkerStore.Load(locked.LocalData, 1).State, "marker aborted");
+        Equal(JvmMarkerState.Aborted, JvmSettingsMarkerStore.Load(locked.LocalData, JvmPolicy.PolicyVersion).State, "marker aborted");
 
         // A child appears during the close rounds: fallback F instead of forcing.
         Rig late = Rig.Create(Path.Combine(root, "late-child"), "instance-1.21.1.cfg", "kewz");
