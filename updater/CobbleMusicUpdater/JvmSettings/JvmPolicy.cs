@@ -1,7 +1,8 @@
 namespace CobbleMusicUpdater;
 
 /// <summary>A heap tier chosen from physical RAM. <see cref="IsBelowMinimum"/> tiers never change memory settings.</summary>
-internal sealed record JvmHeapTier(string Name, int MaxMemAllocMiB, int MinMemAllocMiB)
+/// <see cref="LowMemory"/> marks the tier that gets a heap but under what the pack needs (the player is told plainly).
+internal sealed record JvmHeapTier(string Name, int MaxMemAllocMiB, int MinMemAllocMiB, bool LowMemory = false)
 {
     public bool IsBelowMinimum => MaxMemAllocMiB == 0;
 }
@@ -17,12 +18,13 @@ internal sealed record JvmDesiredState(int PolicyVersion, JvmHeapTier Tier, IRea
 }
 
 /// <summary>
-/// Policy version 1, compiled into the exe (jvm-args FINDINGS section 7). Nothing here is read from remote or local data:
+/// Policy version 2, compiled into the exe (jvm-args FINDINGS section 7; version 2, Nov 27 2026: the tiers raised after the
+/// heap games of Nov 22, which found that the whole pack needs about 10 GiB of heap). Nothing here is read from remote or local data:
 /// changing the policy means shipping a new signed updater, and bumping <see cref="PolicyVersion"/> resets the loop guard.
 /// </summary>
 internal static class JvmPolicy
 {
-    public const int PolicyVersion = 1;
+    public const int PolicyVersion = 2;
     private const ulong GiB = 1024UL * 1024 * 1024;
 
     /// <summary>The GC log output. Relative to the game's working directory (INST_MC_DIR), which must contain logs/.</summary>
@@ -59,7 +61,9 @@ internal static class JvmPolicy
 
     /// <summary>
     /// Heap tier by GlobalMemoryStatusEx.ullTotalPhys (the same source Prism uses). Boundaries are whole GiB and inclusive at
-    /// the lower edge: 11 GiB - 1 byte is below minimum, 11 GiB exactly is the 16 GB class.
+    /// the lower edge: 11 GiB - 1 byte is below minimum, 11 GiB exactly is the 12 GB class. Policy 2 (Nov 27 2026): the pack needs
+    /// about 10 GiB (Lyra's heap games), so a 16 GB PC (about 15.x GiB usable) gets 10240 and anything from 24 GiB gets 12288; a
+    /// 12 GB PC gets 8192 and a plain warning; Xms = min(4096, Xmx / 2).
     /// </summary>
     public static JvmHeapTier TierFor(ulong totalPhysicalBytes)
     {
@@ -67,19 +71,15 @@ internal static class JvmPolicy
         {
             return new JvmHeapTier("below pack minimum", 0, 0);
         }
-        if (totalPhysicalBytes < 19 * GiB)
+        if (totalPhysicalBytes < 15 * GiB)
         {
-            return new JvmHeapTier("16 GB class", 7168, 3584);
+            return new JvmHeapTier("12 GB class", 8192, 4096, LowMemory: true);
         }
-        if (totalPhysicalBytes < 27 * GiB)
+        if (totalPhysicalBytes < 24 * GiB)
         {
-            return new JvmHeapTier("24 GB class", 8192, 4096);
+            return new JvmHeapTier("16 GB class", 10240, 4096);
         }
-        if (totalPhysicalBytes < 43 * GiB)
-        {
-            return new JvmHeapTier("32 GB class", 10000, 4096);
-        }
-        return new JvmHeapTier("48 GB and up", 12288, 4096);
+        return new JvmHeapTier("24 GB and up", 12288, 4096);
     }
 
     public static JvmDesiredState DesiredFor(ulong totalPhysicalBytes) =>

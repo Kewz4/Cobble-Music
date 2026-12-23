@@ -181,6 +181,17 @@ internal sealed class JvmSettingsCoordinator
         // A3. Only if missing.
         JvmMergeResult merge = inspection.Merge;
         JvmDesiredState desired = inspection.Desired;
+        // Policy 2: the player is told plainly when this PC is below the pack minimum (nothing is changed) or low on memory.
+        if (desired.Tier.IsBelowMinimum)
+        {
+            _log($"this PC has {totalPhysical / (1024 * 1024)} MiB of RAM, below the pack minimum; memory is not changed.");
+            Report(JvmSettingsText.BelowMinimum);
+        }
+        else if (desired.Tier.LowMemory)
+        {
+            _log($"this PC has {totalPhysical / (1024 * 1024)} MiB of RAM ({desired.Tier.Name}): low for the pack, told plainly.");
+            Report(JvmSettingsText.LowMemory);
+        }
         foreach (string warning in merge.Warnings)
         {
             _log("warning: " + warning);
@@ -219,7 +230,9 @@ internal sealed class JvmSettingsCoordinator
         }
         if (desired.Tier.IsBelowMinimum)
         {
-            return Defer($"this PC has {totalPhysical / (1024 * 1024)} MiB of RAM, below the pack minimum");
+            // No "later launch" card: memory is never changed on such a PC, and the below-minimum card already says why.
+            _log($"deferred (no attempt counted): this PC has {totalPhysical / (1024 * 1024)} MiB of RAM, below the pack minimum.");
+            return JvmPreLaunchOutcome.Deferred;
         }
         if (!CanWrite(paths.InstanceDirectory))
         {

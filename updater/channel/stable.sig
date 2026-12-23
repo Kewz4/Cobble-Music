@@ -2,5 +2,5 @@
   "schemaVersion": 1,
   "algorithm": "Ed25519",
   "keyId": "cobble-music-release-1",
-  "signature": "/bEHlwpu\u002B\u002BRhY4WsR/3/luSBuERiKaE70LTFqx9X019c7W18WWaZiloN22S8//ZeEGmPT6\u002BwVXetyLCi3keeDA=="
+  "signature": "w6TVQdNv03O042QnHuBbJ0WdCU\u002Bo72SZVxed5/79DIUwOkerlbjpeXPXCRkP6yzU49rKaOKk\u002BC/8qiCRsu92Dw=="
 }
