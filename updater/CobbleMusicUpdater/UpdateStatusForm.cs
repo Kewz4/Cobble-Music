@@ -437,6 +437,15 @@ internal sealed class UpdateStatusForm : Form
         _detailLabel.Text = update.Detail ?? (update.Phase == UpdatePhase.Downloading && update.TotalBytes > 0 // [lock-v2] Detail
             ? TransferMetricsFormatter.FormatDownloadDetail(update, transferMetrics)
             : DetailFor(update));
+        if (update.DwellMilliseconds > 0)
+        {
+            _closeTimer.Interval = update.DwellMilliseconds; // 1.2.24: a sentence the player should be able to read
+        }
+        // 1.2.24: a sentence may need a second line; the labels keep the height of the last layout, so lay out again.
+        if (IsHandleCreated && TextHeights() != _laidTextHeights)
+        {
+            PerformLayout();
+        }
         ShowTakeoverOffer(update.Phase == UpdatePhase.WaitingCanStop); // [lock-v2]
         switch (update.Phase)
         {
@@ -463,7 +472,7 @@ internal sealed class UpdateStatusForm : Form
         if (update.Phase == UpdatePhase.Downloading && update.TotalBytes > 0)
         {
             int percent = (int)Math.Clamp(Math.Round(update.CompletedBytes * 100d / update.TotalBytes), 0, 100);
-            return $"Downloading update — {percent}%";
+            return $"{(update.Message == RendererText.GettingReady ? update.Message : "Downloading update")} — {percent}%";
         }
         if (update.Phase == UpdatePhase.Applying && update.TotalItems > 0)
         {
@@ -532,6 +541,7 @@ internal sealed class UpdateStatusForm : Form
             {
                 ClientSize = layout.ClientSize;
             }
+            _laidTextHeights = TextHeights();
             _titleLabel.Bounds = layout.TitleBounds;
             _minimizeButton.Bounds = layout.MinimizeBounds;
             _forceCloseButton.Bounds = layout.ForceCloseBounds;
@@ -545,6 +555,15 @@ internal sealed class UpdateStatusForm : Form
         {
             _layingOutContent = false;
         }
+    }
+
+    private (int Status, int Detail) _laidTextHeights;
+
+    private (int Status, int Detail) TextHeights()
+    {
+        int width = Math.Max(1, CalculateClientWidth(DeviceDpi, _showCloseButton ? _closeButton.GetPreferredSize(Size.Empty).Width : 0)
+            - ScaleLogical(25) - ScaleLogical(25));
+        return (PreferredHeight(_statusLabel, width), PreferredHeight(_detailLabel, Math.Max(1, width - ScaleLogical(1))));
     }
 
     private static int PreferredHeight(Label label, int width) =>

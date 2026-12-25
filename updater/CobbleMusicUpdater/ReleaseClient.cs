@@ -33,8 +33,11 @@ internal sealed class ReleaseClient : IDisposable
         PropertyNameCaseInsensitive = true
     };
 
+    // Tests only: a whole run (Program.RunForLaunchAsync) against an in-process stand-in for GitHub.
+    internal static Func<HttpMessageHandler>? HandlerForTests { get; set; }
+
     public ReleaseClient(TimeSpan timeout)
-        : this(CreateDefaultHandler(), timeout)
+        : this(HandlerForTests?.Invoke() ?? CreateDefaultHandler(), timeout)
     {
     }
 

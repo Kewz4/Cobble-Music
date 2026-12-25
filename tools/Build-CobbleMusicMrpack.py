@@ -92,6 +92,8 @@ def should_exclude_override(relative: str) -> bool:
         return True
     if lowered == "config/dreamdisplays/config.toml":
         return True
+    if lowered == "config/kewz-renderer.json":
+        return True  # the player's own choice of renderer: a copy of it would switch every new player
     if any(part in (".git", ".svn", "__pycache__") for part in parts):
         return True
     if parts[0] == "config" and "cache" in parts:

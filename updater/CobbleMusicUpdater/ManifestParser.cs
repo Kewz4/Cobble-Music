@@ -72,6 +72,7 @@ internal static class ManifestParser
             throw new InvalidDataException("Signed release manifest overlaps managed files and create-only defaults.");
         }
         PerformanceProfilePolicy.Validate(manifest, files, seedFiles, requiredUpdater!);
+        RendererSetPolicy.DropUnlessSound(manifest, files);
 
         if (manifest.SchemaVersion == 1)
         {
@@ -113,8 +114,9 @@ internal static class ManifestParser
     public static IReadOnlyCollection<ManifestFile> ManagedPayloadContents(UpdateManifest manifest) =>
         manifest.SchemaVersion == 1 ? manifest.Files : manifest.PayloadFiles;
 
+    // The jars of a second set lie in the payload under a root of their own that no install step ever lays.
     public static IReadOnlyCollection<ManifestFile> PayloadContents(UpdateManifest manifest) =>
-        ManagedPayloadContents(manifest).Concat(manifest.SeedFiles).ToArray();
+        ManagedPayloadContents(manifest).Concat(manifest.SeedFiles).Concat(RendererSetPolicy.PayloadFiles(manifest)).ToArray();
 
     private static void ValidatePayload(UpdatePayload payload, IReadOnlyDictionary<string, Uri> assetUrls)
     {

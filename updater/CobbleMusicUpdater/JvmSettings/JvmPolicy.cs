@@ -8,7 +8,7 @@ internal sealed record JvmHeapTier(string Name, int MaxMemAllocMiB, int MinMemAl
 }
 
 /// <summary>One JVM argument the policy adds when its key is absent from the player's effective JvmArgs.</summary>
-internal sealed record JvmPolicyFlag(string Token, string Key, bool IsGcGroup, bool IsGcLog);
+internal sealed record JvmPolicyFlag(string Token, string Key, bool IsGcGroup, bool IsGcLog, bool IsG1Word = false);
 
 /// <summary>The desired state D for one PC: the heap floor and Xms from the tier, plus the flag list.</summary>
 internal sealed record JvmDesiredState(int PolicyVersion, JvmHeapTier Tier, IReadOnlyList<JvmPolicyFlag> Flags)
@@ -18,28 +18,68 @@ internal sealed record JvmDesiredState(int PolicyVersion, JvmHeapTier Tier, IRea
 }
 
 /// <summary>
-/// Policy version 2, compiled into the exe (jvm-args FINDINGS section 7; version 2, Nov 27 2026: the tiers raised after the
-/// heap games of Nov 22, which found that the whole pack needs about 10 GiB of heap). Nothing here is read from remote or local data:
+/// Policy version 3, compiled into the exe (jvm-args FINDINGS section 7; version 2, Nov 27 2026: the tiers raised after the
+/// heap games of Nov 22, which found that the whole pack needs about 10 GiB of heap; version 3, Dec 24 2026: words that make
+/// the game smoother after joining - G1 starts marking later, the quick translator starts earlier and the code memory is
+/// bigger). Nothing here is read from remote or local data:
 /// changing the policy means shipping a new signed updater, and bumping <see cref="PolicyVersion"/> resets the loop guard.
 /// </summary>
 internal static class JvmPolicy
 {
-    public const int PolicyVersion = 2;
+    public const int PolicyVersion = 3;
     private const ulong GiB = 1024UL * 1024 * 1024;
 
     /// <summary>The GC log output. Relative to the game's working directory (INST_MC_DIR), which must contain logs/.</summary>
     public const string GcLogToken = "-Xlog:gc*,stringdedup*=info:file=logs/gc.log:time,uptime,level,tags:filecount=5,filesize=20M";
 
+    /// <summary>
+    /// Words an earlier policy wrote with another value. They do not count as the player's own; the new value goes behind them
+    /// and wins (HotSpot takes the last one).
+    /// </summary>
+    public static readonly IReadOnlySet<string> FormerTokens = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "-XX:G1ReservePercent=15"
+    };
+
+    /// <summary>
+    /// The four code memory sizes belong together: Java refuses to start when the parts do not add up to the whole, so they are
+    /// added only when the player's line has none of them.
+    /// </summary>
+    public static readonly IReadOnlySet<string> CodeSizeKeys = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "ReservedCodeCacheSize", "NonNMethodCodeHeapSize", "ProfiledCodeHeapSize", "NonProfiledCodeHeapSize"
+    };
+
     // The GC group is suppressed as a whole when the player already selects any collector (section 8): the G1 tuning flags
-    // mean nothing on another collector, and a second selector is fatal at JVM start. UseStringDeduplication is kept in the
-    // group on purpose: it is harmless on G1/ZGC/Shenandoah, but not every collector a player might pick (Epsilon) supports it,
-    // so the conservative reading of "none of our GC group" includes it.
+    // mean nothing on another collector, and a second selector is fatal at JVM start. The one exception: with G1 alone selected
+    // by -XX:+UseG1GC (ours since policy 1) the words only G1 knows (IsG1Word) are still added. UseStringDeduplication is kept
+    // in the group on purpose: it is harmless on G1/ZGC/Shenandoah, but not every collector a player might pick (Epsilon)
+    // supports it, so the conservative reading of "none of our GC group" includes it.
     public static readonly IReadOnlyList<JvmPolicyFlag> Flags =
     [
+        // a word some Java does not know is skipped instead of ending the game before it starts
+        new("-XX:+IgnoreUnrecognizedVMOptions", "IgnoreUnrecognizedVMOptions", IsGcGroup: false, IsGcLog: false),
         new("-XX:+UseG1GC", "UseG1GC", IsGcGroup: true, IsGcLog: false),
         new("-XX:MaxGCPauseMillis=50", "MaxGCPauseMillis", IsGcGroup: true, IsGcLog: false),
-        new("-XX:G1ReservePercent=15", "G1ReservePercent", IsGcGroup: true, IsGcLog: false),
         new("-XX:+UseStringDeduplication", "UseStringDeduplication", IsGcGroup: true, IsGcLog: false),
+        // the collector starts its marking only when the memory is really full: the pack's living data fill 75 % of it, so it
+        // never stopped before
+        new("-XX:-G1UseAdaptiveIHOP", "G1UseAdaptiveIHOP", IsGcGroup: true, IsGcLog: false, IsG1Word: true),
+        new("-XX:InitiatingHeapOccupancyPercent=80", "InitiatingHeapOccupancyPercent", IsGcGroup: true, IsGcLog: false, IsG1Word: true),
+        new("-XX:G1ReservePercent=12", "G1ReservePercent", IsGcGroup: true, IsGcLog: false, IsG1Word: true),
+        // the quick translator begins earlier: half the long pictures in the first minutes after joining
+        new("-XX:Tier0InvokeNotifyFreqLog=4", "Tier0InvokeNotifyFreqLog", IsGcGroup: false, IsGcLog: false),
+        new("-XX:Tier0BackedgeNotifyFreqLog=7", "Tier0BackedgeNotifyFreqLog", IsGcGroup: false, IsGcLog: false),
+        new("-XX:Tier3InvocationThreshold=25", "Tier3InvocationThreshold", IsGcGroup: false, IsGcLog: false),
+        new("-XX:Tier3MinInvocationThreshold=12", "Tier3MinInvocationThreshold", IsGcGroup: false, IsGcLog: false),
+        new("-XX:Tier3CompileThreshold=250", "Tier3CompileThreshold", IsGcGroup: false, IsGcLog: false),
+        new("-XX:Tier3BackEdgeThreshold=7500", "Tier3BackEdgeThreshold", IsGcGroup: false, IsGcLog: false),
+        // room for the translated code (240 MB before; it filled up and started the collector): 16 + 248 + 248 = 512
+        new("-XX:ReservedCodeCacheSize=512M", "ReservedCodeCacheSize", IsGcGroup: false, IsGcLog: false),
+        new("-XX:NonNMethodCodeHeapSize=16M", "NonNMethodCodeHeapSize", IsGcGroup: false, IsGcLog: false),
+        new("-XX:ProfiledCodeHeapSize=248M", "ProfiledCodeHeapSize", IsGcGroup: false, IsGcLog: false),
+        new("-XX:NonProfiledCodeHeapSize=248M", "NonProfiledCodeHeapSize", IsGcGroup: false, IsGcLog: false),
+        new("-XX:SweeperThreshold=70", "SweeperThreshold", IsGcGroup: false, IsGcLog: false),
         new(GcLogToken, "Xlog:gc-file", IsGcGroup: false, IsGcLog: true)
     ];
 

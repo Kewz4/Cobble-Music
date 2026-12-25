@@ -33,6 +33,8 @@ internal sealed record UpdateProgress(
 {
     // [lock-v2] Optional second line for the card; null keeps the phase's standard detail text.
     public string? Detail { get; init; }
+    // 1.2.24: how long the card stays when this is its last text; 0 keeps the usual short moment.
+    public int DwellMilliseconds { get; init; }
 }
 
 internal readonly record struct PartDownloadProgress(

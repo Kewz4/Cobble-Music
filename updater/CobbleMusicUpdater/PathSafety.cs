@@ -94,6 +94,7 @@ internal static class PathSafety
             || path.Equals("config/zoomify.json", StringComparison.OrdinalIgnoreCase)
             || path.Equals("config/etf_warnings.json", StringComparison.OrdinalIgnoreCase)
             || path.Equals("config/sodium-fingerprint.json", StringComparison.OrdinalIgnoreCase)
+            || path.Equals(RendererChoicePath, StringComparison.OrdinalIgnoreCase)
             || path.Equals("config/spark/activity.json", StringComparison.OrdinalIgnoreCase)
             || path.Equals("config/spark/tmp/about.txt", StringComparison.OrdinalIgnoreCase)
             || path.Equals("config/spark/tmp-client/about.txt", StringComparison.OrdinalIgnoreCase)
@@ -160,6 +161,10 @@ internal static class PathSafety
     };
 
     public const string PerformanceLedgerPath = "cobble-music-updater/performance-state.json";
+    // 1.2.24: which jars true Vulkan moved, and the player's own choice. The choice is never part of a release: a default
+    // of it would switch every player.
+    public const string RendererLedgerPath = "cobble-music-updater/renderer-state.json";
+    public const string RendererChoicePath = "config/kewz-renderer.json";
 
     public static string? PerformanceSettingFormat(string normalizedRelativePath) =>
         !IsShaderSettingPath(normalizedRelativePath)
@@ -210,7 +215,8 @@ internal static class PathSafety
     // Files a performance transaction may create, replace or delete (recovery validates journals against this).
     public static bool IsPerformanceOutcomeAllowed(string normalizedRelativePath)
     {
-        if (normalizedRelativePath.Equals(PerformanceLedgerPath, StringComparison.OrdinalIgnoreCase)) return true;
+        if (normalizedRelativePath.Equals(PerformanceLedgerPath, StringComparison.OrdinalIgnoreCase)
+            || normalizedRelativePath.Equals(RendererLedgerPath, StringComparison.OrdinalIgnoreCase)) return true;
         if (IsOfficialPackProfilePath(normalizedRelativePath)) return true;
         if (PerformanceSettingFormat(normalizedRelativePath) is not null) return true;
         if (normalizedRelativePath.EndsWith(".jar.disabled", StringComparison.OrdinalIgnoreCase))

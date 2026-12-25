@@ -74,8 +74,15 @@ internal static class JvmMerge
         }
 
         // Flags, key-based so the player's value always wins.
-        var presentKeys = new HashSet<string>(tokens.Select(JvmPolicy.XxKey).OfType<string>(), StringComparer.Ordinal);
+        // A word an earlier policy wrote with another value is not the player's own.
+        var presentKeys = new HashSet<string>(
+            tokens.Where(token => !JvmPolicy.FormerTokens.Contains(token)).Select(JvmPolicy.XxKey).OfType<string>(),
+            StringComparer.Ordinal);
         string? gcSelector = presentKeys.FirstOrDefault(JvmPolicy.GcSelectorKeys.Contains);
+        // -XX:+UseG1GC is ours since policy 1: with it alone, the words only G1 knows still belong to it.
+        bool g1Alone = tokens.Contains("-XX:+UseG1GC")
+            && presentKeys.Where(JvmPolicy.GcSelectorKeys.Contains).All(key => key == "UseG1GC");
+        bool codeSizesTheirs = JvmPolicy.CodeSizeKeys.Any(presentKeys.Contains);
         bool hasGcFileLog = tokens.Any(JvmPolicy.IsGcFileLog);
         var added = new List<string>();
         foreach (JvmPolicyFlag flag in desired.Flags)
@@ -88,7 +95,11 @@ internal static class JvmMerge
                 }
                 continue;
             }
-            if (flag.IsGcGroup && gcSelector is not null)
+            if (flag.IsGcGroup && gcSelector is not null && !(flag.IsG1Word && g1Alone))
+            {
+                continue;
+            }
+            if (codeSizesTheirs && JvmPolicy.CodeSizeKeys.Contains(flag.Key))
             {
                 continue;
             }
@@ -99,7 +110,8 @@ internal static class JvmMerge
         }
         if (gcSelector is not null)
         {
-            reasons.Add($"the player selects a collector ({gcSelector}), so none of the GC group is added");
+            string groupNote = g1Alone ? "only the G1 words of the GC group are added" : "none of the GC group is added";
+            reasons.Add($"the player selects a collector ({gcSelector}), so {groupNote}");
         }
         foreach (string key in JvmPolicy.WarnKeys.Where(presentKeys.Contains))
         {
