@@ -186,6 +186,13 @@ shader profiles; the updater refuses such targets. The invariants:
   rejects the release ("requires updater 1.2.22") when the floor is 1.2.22, so the stable channel must serve 1.2.22
   before such a release is published (the publisher refuses otherwise).
 
+Updater 1.2.25 makes **true Vulkan the default** (Kewz, 2026-12-25: "I said true Vulkan default. From start for everyone."): a
+player without `config/kewz-renderer.json` gets it at the very first start, when the release offers the set, light mode is off,
+no earlier try went back, the Ultimate look (OpenGL only) is not on, and the best real graphics card (NVIDIA, AMD or Intel, present
+in the PC) has 5,500 MB or more. The updater then writes `{"renderer":"true_vulkan","by":"default"}`, the same line the game
+writes; `by` says that nobody chose it by hand. Any file there is a choice and is never changed by the default. A card that cannot
+do it goes back to the normal version by itself, as before. `--check` writes nothing.
+
 Updater 1.2.24 adds **true Vulkan** (Kewz, 2026-12-23: "I asked for true Vulkan on launch."): before the game starts it
 lays one of two sets of mods, `standard` or `true_vulkan`. The second set is the same release with some jars taken out
 and some put in; both lists stand in the signed manifest and change per release without an updater release:

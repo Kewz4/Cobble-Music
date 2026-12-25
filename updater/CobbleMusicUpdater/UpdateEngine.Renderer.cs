@@ -43,12 +43,62 @@ internal sealed partial class UpdateEngine
     private bool IsLaidForTrueVulkan(string path) =>
         _rendererPlan is { Stays: true, Set: { } set } && set.Add.Any(file => file.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
 
-    private RendererPlan PrepareRendererPlan(UpdateManifest target)
+    // What the game asks of a card before it offers true Vulkan (kewz-video-presets: 5,500 MB). Everything else a card must
+    // be able to do only the game can ask; a card that fails goes back to the normal version by itself (RendererNote).
+    private const long TrueVulkanCardBytes = 5500L * 1024 * 1024;
+    private static readonly string[] CardMakers = ["ven_10de", "ven_1002", "ven_8086"];
+
+    // 1.2.25 (Kewz, 2026-12-25: "I said true Vulkan default. From start for everyone."): the player never chose, no try went
+    // wrong, the Ultimate look (it needs OpenGL) is not on, and the best real card has enough memory.
+    private bool StartsOnTrueVulkan()
+    {
+        if (RendererChoice.IsMade(_paths)) return false;
+        if (RendererCapabilities.Read(_paths)?.LastResult?.What == RendererResult.WentBack) return false;
+        if (PlaysUltimate())
+        {
+            _log("True Vulkan is the default, but the Ultimate look is on and needs OpenGL, so the normal version stays.");
+            return false;
+        }
+        GpuAdapterInfo? best;
+        try
+        {
+            best = (_performanceEnvironment.ReadGpus() ?? [])
+                .Where(gpu => gpu.Present != false && CardMakers.Any(maker =>
+                    (gpu.DeviceId + " " + gpu.HardwareId).Contains(maker, StringComparison.OrdinalIgnoreCase)))
+                .MaxBy(gpu => gpu.MemoryBytes);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _log($"True Vulkan is the default, but the graphics card could not be read ({exception.GetType().Name}); the normal version is used.");
+            return false;
+        }
+        bool enough = best is not null && best.MemoryBytes >= TrueVulkanCardBytes;
+        _log($"True Vulkan is the default: {(best is null ? "no graphics card was found" : $"{best.Name}, {best.MemoryBytes / (1024 * 1024)} MB")}, "
+            + (enough ? "so this start gets it." : $"but it needs {TrueVulkanCardBytes / (1024 * 1024)} MB, so the normal version is used."));
+        return enough;
+    }
+
+    private bool PlaysUltimate()
+    {
+        try
+        {
+            return RendererFiles.ReadSmall(SafeLocal("config/iris.properties")) is { } bytes
+                && System.Text.Encoding.UTF8.GetString(bytes).Split('\n').Any(line =>
+                    line.StartsWith("shaderPack=", StringComparison.Ordinal) && line.Contains("Iteration RP", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception exception) when (RendererFiles.IsFileFailure(exception))
+        {
+            return false;
+        }
+    }
+
+    private RendererPlan PrepareRendererPlan(UpdateManifest target, bool checkOnly)
     {
         RendererLedger ledger = RendererLedgerStore.Load(_paths, _log);
         RendererSet? set = target.RendererSets?.TrueVulkan;
         bool lite = _performancePlan?.Mode == PerformanceMode.Lite;
-        bool chosen = RendererChoice.WantsTrueVulkan(_paths, _log);
+        bool chosen = RendererChoice.WantsTrueVulkan(_paths, _log)
+            || !checkOnly && set is not null && !lite && StartsOnTrueVulkan() && RendererChoice.MakeDefault(_paths, _log);
         bool didNotStart = false;
         if (ledger.IsTrueVulkan)
         {

@@ -90,6 +90,7 @@ internal static partial class Program
         {
             Publish(0);
             Directory.CreateDirectory(Path.Combine(game, "config"));
+            Choose("standard"); // 1.2.25: without a choice it would depend on this PC's graphics card (TestRendererDefaultAsync has made-up ones)
             await StartAsync("1. first start, normal version");
             Folder(0, false, "installed");
             Choose("true_vulkan");

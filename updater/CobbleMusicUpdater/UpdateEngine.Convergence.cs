@@ -41,7 +41,7 @@ internal sealed partial class UpdateEngine
         _performancePlan = await PreparePerformancePlanAsync(target, checkOnly, token);
         // 1.2.24: true Vulkan leaves first when it is not wanted any more or its lists changed, so everything below works on
         // the plain standard set; while it stays, its jars and the ones it moved out are left alone.
-        _rendererPlan = PrepareRendererPlan(target);
+        _rendererPlan = PrepareRendererPlan(target, checkOnly);
         bool repairBringsStandard = _rendererPlan.Leaves && !checkOnly && !await LeaveTrueVulkanAsync(token);
         string completion = await ConvergeFilesAsync(catalog, latest, target, state, checkOnly, token);
         if (!checkOnly)
