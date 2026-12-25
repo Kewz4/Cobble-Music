@@ -54,6 +54,15 @@ internal static partial class Program
             {
                 return await RendererEndToEndCliAsync(args); // 1.2.24 (RendererEndToEnd.cs)
             }
+            if (args.Length == 2 && args[0] == "--question-pictures")
+            {
+                return DrawPerformanceQuestion(args[1]); // 1.2.26 (PerformanceQuestionTests.cs)
+            }
+            if (args.Length == 1 && args[0] == "--performance-question")
+            {
+                await TestPerformanceQuestionAsync(Path.Combine(tempRoot, "performance-question"));
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--renderer-sets")
             {
                 await TestRendererSetsAsync(Path.Combine(tempRoot, "renderer-sets"));
@@ -103,6 +112,7 @@ internal static partial class Program
             await TestConditionalKeyCollisionMigrationAsync(Path.Combine(tempRoot, "key-collision-migration"));
             await TestFtbForceCompleteKeyMigrationAsync(Path.Combine(tempRoot, "ftb-key-migration"));
             await TestPerformanceModeAsync(Path.Combine(tempRoot, "performance-mode")); // 1.2.22 lite mode (PerformanceModeTests.cs)
+            await TestPerformanceQuestionAsync(Path.Combine(tempRoot, "performance-question")); // 1.2.26 (PerformanceQuestionTests.cs)
             await TestRendererSetsAsync(Path.Combine(tempRoot, "renderer-sets")); // 1.2.24 true Vulkan (RendererSetTests.cs)
             await TestJournalCommitBoundaryAsync(Path.Combine(tempRoot, "journal"));
             await TestCrossVolumeTransactionRecoveryAsync(Path.Combine(tempRoot, "cross-volume"));

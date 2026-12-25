@@ -332,6 +332,53 @@ internal static class PerformanceModeFile
         + "#\r\n"
         + StatusPrefix + " " + status + "\r\n";
 
+    // 1.2.26: the answer to the updater's question becomes the mode line. Every other line stays byte-for-byte; a missing file is made
+    // from the template. False: it could not be written.
+    public static bool WriteMode(string path, string mode, string status, Action<string> log)
+    {
+        if (mode is not ("auto" or "lite" or "full")) throw new ArgumentException("Unknown mode.", nameof(mode));
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            if (!File.Exists(path))
+            {
+                WriteAtomic(path, Encoding.UTF8.GetBytes(Template(status).Replace("\r\nmode=auto\r\n", "\r\nmode=" + mode + "\r\n", StringComparison.Ordinal)));
+                return true;
+            }
+            byte[] bytes = File.ReadAllBytes(path);
+            if (bytes.Length > 64 * 1024) return false;
+            string text = new UTF8Encoding(false, false).GetString(bytes);
+            string[] lines = text.Split('\n');
+            int index = Array.FindIndex(lines, IsModeLine);
+            if (index >= 0)
+            {
+                lines[index] = "mode=" + mode + (lines[index].EndsWith('\r') ? "\r" : "");
+                text = string.Join('\n', lines);
+            }
+            else
+            {
+                string newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+                text += (text.Length == 0 || text.EndsWith('\n') ? "" : newline) + "mode=" + mode + newline;
+            }
+            WriteAtomic(path, Encoding.UTF8.GetBytes(text));
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            log($"performance-mode.txt could not be written ({exception.GetType().Name}).");
+            return false;
+        }
+    }
+
+    // The line Read takes the mode from (the first one of its kind).
+    private static bool IsModeLine(string rawLine)
+    {
+        string line = rawLine.Trim().TrimStart('\uFEFF');
+        int separator = line.IndexOfAny(['=', ':']);
+        return line.Length > 0 && !line.StartsWith('#') && separator >= 0
+            && line[..separator].Trim().Equals("mode", StringComparison.OrdinalIgnoreCase);
+    }
+
     // Creates the file when it is missing, or refreshes only its status line. The player's mode line and
     // every other line stay byte-for-byte as they are. Never throws: this file is a convenience.
     public static void EnsureStatus(string path, string status, Action<string> log)
