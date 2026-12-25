@@ -273,6 +273,27 @@ internal static class RendererChoice
         }
     }
 
+    // 1.2.25 (Kewz, 2026-12-25: "I said true Vulkan default. From start for everyone."): any file counts as a choice, also a
+    // broken one. Only a player without a file starts on true Vulkan by default.
+    public static bool IsMade(UpdaterPaths paths) => File.Exists(PathFor(paths));
+
+    // The same line the game writes. "by" says that nobody chose it by hand; the button in the game's settings takes it away.
+    public static bool MakeDefault(UpdaterPaths paths, Action<string> log)
+    {
+        try
+        {
+            RendererFiles.WriteAtomic(PathFor(paths), Encoding.UTF8.GetBytes(DefaultLine));
+            return true;
+        }
+        catch (Exception exception) when (RendererFiles.IsFileFailure(exception))
+        {
+            log($"{PathSafety.RendererChoicePath} could not be written ({exception.Message}); the normal version is used.");
+            return false;
+        }
+    }
+
+    internal const string DefaultLine = "{\"renderer\":\"true_vulkan\",\"by\":\"default\"}\n";
+
     // Chosen and offered, but not laid yet: that needs the signed lists and the jars, so it needs the release check.
     public static bool WaitsForConnection(UpdaterPaths paths) =>
         WantsTrueVulkan(paths, _ => { }) && !RendererLedgerStore.Load(paths, _ => { }).IsTrueVulkan

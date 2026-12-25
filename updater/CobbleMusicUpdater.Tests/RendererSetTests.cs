@@ -40,6 +40,7 @@ internal static partial class Program
             await TestRendererReleaseWithoutSetAsync(Path.Combine(root, "without"), signer);
             await TestRendererOldRecordsAsync(Path.Combine(root, "old-records"), signer);
             await TestRendererSpecialCasesAsync(Path.Combine(root, "special"), signer);
+            await TestRendererDefaultAsync(Path.Combine(root, "default"), signer); // 1.2.25
         }
         finally
         {
@@ -47,7 +48,7 @@ internal static partial class Program
         }
         await RunRendererEndToEndAsync(Path.Combine(root, "end-to-end"), [], line => { });
         Console.WriteLine("True Vulkan checks passed: signed lists, choice, note once/twice/crash/offline, damaged and missing jars, only the needed "
-            + "payload parts, update while laid, light mode, power cuts at every step both ways, releases without the set, lost records, window texts, whole starts.");
+            + "payload parts, update while laid, light mode, power cuts at every step both ways, releases without the set, lost records, window texts, whole starts, true Vulkan as the default.");
     }
 
     // ---- rules --------------------------------------------------------------------------------------------------------
@@ -387,7 +388,8 @@ internal static partial class Program
         WriteConvergenceFileAsync(f.Paths, PathSafety.RendererChoicePath, Encoding.UTF8.GetBytes($"{{\"renderer\": \"{renderer}\"}}")).GetAwaiter().GetResult();
 
     // One start of the game, as Program does it. "titleScreen": our mod deletes the note there.
-    private static async Task<List<string>> StartGameAsync(RendererFixture f, bool titleScreen = true, bool offline = false)
+    private static async Task<List<string>> StartGameAsync(RendererFixture f, bool titleScreen = true, bool offline = false, PerformanceEnvironment? pc = null,
+        bool checkOnly = false)
     {
         var logs = new List<string>();
         var card = new CapturedUpdateProgress();
@@ -397,8 +399,8 @@ internal static partial class Program
         await new UpdateEngine(f.Paths, f.Configuration, logs.Add, progress).LeaveTrueVulkanBeforeCheckAsync(NoCancellation);
         if (!offline)
         {
-            await new UpdateEngine(f.Paths, f.Configuration, logs.Add, progress, verifiedCatalog: f.Catalog, performanceEnvironment: DonPc())
-                .CheckAndUpdateAsync([], checkOnly: false, NoCancellation);
+            await new UpdateEngine(f.Paths, f.Configuration, logs.Add, progress, verifiedCatalog: f.Catalog, performanceEnvironment: pc ?? SmallCard())
+                .CheckAndUpdateAsync([], checkOnly, NoCancellation);
         }
         else progress.Report(new UpdateProgress(UpdatePhase.Fallback, "offline"));
         Equal(false, File.Exists(TransactionStore.JournalPath(f.Paths)), "every start finishes its journal");
@@ -406,6 +408,15 @@ internal static partial class Program
         if (titleScreen) File.Delete(RendererNote.PathFor(f.Paths));
         return logs;
     }
+
+    // Every test of 1.2.24 plays on a card that is too small for the default of 1.2.25, so without a choice it stays standard there.
+    private static PerformanceEnvironment SmallCard() => Card("NVIDIA GeForce GTX 1650", "ven_10de", 4095);
+
+    private static PerformanceEnvironment Card(string name, string maker, long megabytes, bool? present = true) => new()
+    {
+        ReadCpuName = () => DonCpu,
+        ReadGpus = () => [new GpuAdapterInfo { Name = name, DeviceId = $"pci\\{maker}&dev_0001", HardwareId = $"PCI\\{maker.ToUpperInvariant()}&DEV_0001", MemoryBytes = megabytes * 1024 * 1024, RegistryKey = "0000", Present = present }]
+    };
 
     private static void ForgetPayloads(RendererFixture f)
     {
@@ -445,6 +456,92 @@ internal static partial class Program
     private static string InGame(RendererFixture f, string path) => PathSafety.CombineUnder(f.Paths.MinecraftDirectory, path);
 
     // ---- the tests -----------------------------------------------------------------------------------------------------
+
+    // 1.2.25 (Kewz, 2026-12-25: "I said true Vulkan default. From start for everyone."): who gets it without ever having chosen.
+    private static async Task TestRendererDefaultAsync(string root, ConvergenceTestSigner signer)
+    {
+        string File_(RendererFixture f) => InGame(f, PathSafety.RendererChoicePath);
+        RendererFixture New(string name, bool withSet = true)
+        {
+            RendererFixture made = NewRendererFixture(Path.Combine(root, name), signer);
+            PublishRenderer(made, "1.0.83", withSet);
+            return made;
+        }
+        async Task Stays(string name, PerformanceEnvironment pc, string context, Action<RendererFixture>? before = null, bool writes = false)
+        {
+            RendererFixture made = New(name);
+            before?.Invoke(made);
+            await StartGameAsync(made, pc: pc);
+            Equal(false, RendererLedgerStore.Load(made.Paths, _ => { }).IsTrueVulkan, context);
+            Equal(writes, File.Exists(File_(made)), context + ": the choice file");
+        }
+
+        // The very first start of a new player.
+        RendererFixture f = New("new");
+        await StartGameAsync(f, pc: Card("NVIDIA GeForce RTX 2070 Super", "ven_10de", 8192));
+        SameFolder(f, trueVulkan: true, "a new player's very first start is on true Vulkan");
+        Equal(RendererChoice.DefaultLine, File.ReadAllText(File_(f)), "with the game's own mark that nobody chose it by hand");
+        ToldGame(f, offered: true, "true_vulkan", "laid", "the first start by default");
+        await StartGameAsync(f, pc: Card("NVIDIA GeForce RTX 2070 Super", "ven_10de", 8192));
+        SameFolder(f, trueVulkan: true, "and it stays");
+        // The player takes the normal version: that is a choice, also for every later start.
+        Choose(f, "standard");
+        await StartGameAsync(f, pc: Card("NVIDIA GeForce RTX 2070 Super", "ven_10de", 8192));
+        SameFolder(f, trueVulkan: false, "the normal version, chosen by hand");
+        await StartGameAsync(f, pc: Card("NVIDIA GeForce RTX 2070 Super", "ven_10de", 8192));
+        SameFolder(f, trueVulkan: false, "is never taken away again");
+
+        // Somebody who has played the normal version for a while and never chose.
+        f = New("old");
+        await StartGameAsync(f, pc: SmallCard());
+        SameFolder(f, trueVulkan: false, "before");
+        await StartGameAsync(f, pc: Card("AMD Radeon RX 7800 XT", "ven_1002", 16368));
+        SameFolder(f, trueVulkan: true, "every maker's card gets it, also in an install that is there already");
+
+        // It does not reach the title screen twice: back, and it stays back.
+        f = New("back");
+        PerformanceEnvironment arc = Card("Intel(R) Arc(TM) A750 Graphics", "ven_8086", 8128);
+        await StartGameAsync(f, titleScreen: false, pc: arc);
+        await StartGameAsync(f, titleScreen: false, pc: arc);
+        SameFolder(f, trueVulkan: true, "one more try");
+        await StartGameAsync(f, titleScreen: false, pc: arc);
+        SameFolder(f, trueVulkan: false, "then the normal version is back");
+        ToldGame(f, offered: true, "standard", "went_back", "the way back from the default");
+        await StartGameAsync(f, pc: arc);
+        SameFolder(f, trueVulkan: false, "and the default does not start it again");
+        File.Delete(File_(f));
+        await StartGameAsync(f, pc: arc);
+        SameFolder(f, trueVulkan: false, "not even when the choice file is lost");
+
+        // Who does not get it.
+        await Stays("small", SmallCard(), "a card with too little memory");
+        await Stays("just-below", Card("NVIDIA GeForce GTX 1660", "ven_10de", 5499), "one megabyte below the line");
+        await Stays("gone", Card("NVIDIA GeForce RTX 3080", "ven_10de", 10240, present: false), "a card that is not in the PC any more");
+        await Stays("virtual", Card("Parsec Virtual Display Adapter", "root\\parsec", 16384), "a screen that is no graphics card");
+        await Stays("no-card", new PerformanceEnvironment { ReadCpuName = () => DonCpu, ReadGpus = () => [] }, "no card in the list");
+        await Stays("unread", new PerformanceEnvironment { ReadCpuName = () => DonCpu, ReadGpus = () => throw new IOException("made up") }, "a list that cannot be read");
+        PerformanceEnvironment big = Card("NVIDIA GeForce RTX 4090", "ven_10de", 24564);
+        await Stays("broken", big, "a broken choice file is a choice", made => WriteConvergenceFileAsync(made.Paths, PathSafety.RendererChoicePath, Encoding.UTF8.GetBytes("{\"renderer")).GetAwaiter().GetResult(), writes: true);
+        await Stays("ultimate", big, "the Ultimate look is on and needs OpenGL",
+            made => WriteConvergenceFileAsync(made.Paths, "config/iris.properties", Encoding.UTF8.GetBytes("#x\nshaderPack=Max Quality (Iteration RP - Path Traced).zip\n")).GetAwaiter().GetResult());
+        f = New("other-look");
+        await WriteConvergenceFileAsync(f.Paths, "config/iris.properties", Encoding.UTF8.GetBytes("shaderPack=High Quality (Complementary)\r\n"));
+        await StartGameAsync(f, pc: big);
+        Equal(true, RendererLedgerStore.Load(f.Paths, _ => { }).IsTrueVulkan, "any other look does not stand in the way");
+        f = New("without-set", withSet: false);
+        await StartGameAsync(f, pc: big);
+        Equal(false, File.Exists(File_(f)), "a release without the set: nothing is written");
+        SameFolder(f, trueVulkan: false, "a release without the set");
+        f = New("light");
+        Directory.CreateDirectory(f.Paths.InstallationDirectory);
+        var lite = new LitePerformanceProfile { RevisionId = "lite-tv-v1", Detection = RecommendedLines, DisabledMods = [TvSparkles] };
+        PublishRenderer(f, "1.0.84", lite: lite);
+        File.WriteAllText(PerformanceModeFile.PathFor(f.Paths), "mode=lite\r\n");
+        await StartGameAsync(f, pc: big);
+        Equal(false, File.Exists(File_(f)), "light mode: nothing is written");
+        Equal(false, RendererLedgerStore.Load(f.Paths, _ => { }).IsTrueVulkan, "light mode stays the normal version");
+    }
+
 
     private static async Task TestRendererRoundTripAsync(string root, ConvergenceTestSigner signer)
     {
