@@ -26,6 +26,7 @@ internal static class JvmSettingsTests
         TestEscapingTable();
         TestGateLogic();
         TestMergeRules();
+        TestPolicy3StartLines(Path.Combine(root, "policy3"));
         TestTierBoundaries();
         TestLaunchArgumentsCrossCheck();
         TestMarkerStateMachine(Path.Combine(root, "marker"));
@@ -208,20 +209,21 @@ internal static class JvmSettingsTests
         JvmDesiredState desired = JvmPolicy.DesiredFor(32 * GiB);
 
         JvmMergeResult zgc = JvmMerge.Compute(Effective(10000, "-XX:+UseZGC"), desired, 32 * GiB);
-        Equal(JvmPolicy.GcLogToken, string.Join(' ', zgc.AddedTokens), "user ZGC: nothing from the GC group, only the gc log");
-        Equal("-XX:+UseZGC " + JvmPolicy.GcLogToken, zgc.NewJvmArgs, "user text kept verbatim, ours appended");
+        string outsideGcGroup = string.Join(' ', JvmPolicy.Flags.Where(flag => !flag.IsGcGroup).Select(flag => flag.Token));
+        Equal(outsideGcGroup, string.Join(' ', zgc.AddedTokens), "user ZGC: nothing from the GC group, the rest is added");
+        Equal("-XX:+UseZGC " + outsideGcGroup, zgc.NewJvmArgs, "user text kept verbatim, ours appended");
 
         JvmMergeResult dedupOff = JvmMerge.Compute(Effective(10000, "-XX:-UseStringDeduplication"), desired, 32 * GiB);
         Equal(false, dedupOff.AddedTokens.Contains("-XX:+UseStringDeduplication"), "user -XX:-UseStringDeduplication: ours not added");
         Equal(true, dedupOff.NewJvmArgs.StartsWith("-XX:-UseStringDeduplication ", StringComparison.Ordinal), "user dedup flag kept");
-        Equal(4, dedupOff.AddedTokens.Count, "the other four flags are still added");
+        Equal(JvmPolicy.Flags.Count - 1, dedupOff.AddedTokens.Count, "all the other flags are still added");
 
         PrismIniDocument validationCfg = PrismIniDocument.Parse(Fixture("instance-validation.cfg"));
         PrismEffectiveSettings validation = PrismEffectiveSettings.Resolve(validationCfg, PrismIniDocument.Parse(Fixture("prismlauncher.cfg")), 32 * GiB);
         JvmMergeResult validationMerge = JvmMerge.Compute(validation, desired, 32 * GiB);
         Equal(false, validationMerge.AddedTokens.Contains(JvmPolicy.GcLogToken), "Validation -Xlog:gc:file= means no second gc log");
-        Equal("-XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:G1ReservePercent=15 -XX:+UseStringDeduplication",
-            string.Join(' ', validationMerge.AddedTokens), "Validation gets the GC group");
+        Equal(string.Join(' ', JvmPolicy.Flags.Where(flag => !flag.IsGcLog).Select(flag => flag.Token)),
+            string.Join(' ', validationMerge.AddedTokens), "Validation gets every flag but the gc log");
         Equal(true, validationMerge.MemoryMissing, "policy 2: Validation heap 10000 is under the 24 GB and up floor of 12288");
         Equal(true, validationMerge.WriteMemory, "policy 2: memory is written for Validation");
         Equal(12288, validationMerge.TargetMaxMiB, "policy 2: Validation raised to 12288");
@@ -277,6 +279,103 @@ internal static class JvmSettingsTests
         Equal<long?>(null, JvmPolicy.XmxMiB("-Xmxfoo"), "bad -Xmx");
     }
 
+    // ---- Policy 3: real start lines ------------------------------------------------------------------------------------------
+
+    /// <summary>What updater 1.2.18 to 1.2.23 (policy 1 and 2) wrote into an empty line.</summary>
+    private static readonly string Policy2Line =
+        "-XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:G1ReservePercent=15 -XX:+UseStringDeduplication " + JvmPolicy.GcLogToken;
+
+    private const string Policy3Words =
+        "-XX:+IgnoreUnrecognizedVMOptions -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=80 -XX:G1ReservePercent=12 " +
+        "-XX:Tier0InvokeNotifyFreqLog=4 -XX:Tier0BackedgeNotifyFreqLog=7 -XX:Tier3InvocationThreshold=25 " +
+        "-XX:Tier3MinInvocationThreshold=12 -XX:Tier3CompileThreshold=250 -XX:Tier3BackEdgeThreshold=7500 " +
+        "-XX:ReservedCodeCacheSize=512M -XX:NonNMethodCodeHeapSize=16M -XX:ProfiledCodeHeapSize=248M " +
+        "-XX:NonProfiledCodeHeapSize=248M -XX:SweeperThreshold=70";
+
+    private static void TestPolicy3StartLines(string root)
+    {
+        JvmDesiredState desired = JvmPolicy.DesiredFor(32 * GiB);
+        JvmMergeResult Merge(string line) => JvmMerge.Compute(Effective(12288, line), desired, 32 * GiB);
+
+        void SecondRunChangesNothing(JvmMergeResult first, string context)
+        {
+            JvmMergeResult again = Merge(first.NewJvmArgs);
+            Equal(false, again.IsMissing, context + ": second run finds nothing missing");
+            Equal(first.NewJvmArgs, again.NewJvmArgs, context + ": second run keeps the line");
+            IReadOnlyList<string> words = PrismArgs.Split(again.NewJvmArgs);
+            Equal(words.Count, words.Distinct(StringComparer.Ordinal).Count(), context + ": no word twice");
+        }
+
+        // (a) empty
+        JvmMergeResult empty = Merge(string.Empty);
+        Equal(AllFlags, empty.NewJvmArgs, "empty line: every flag");
+        SecondRunChangesNothing(empty, "empty line");
+
+        // (b) and (c) what policy 2 wrote
+        JvmMergeResult old = Merge(Policy2Line);
+        Equal(Policy2Line + " " + Policy3Words, old.NewJvmArgs, "policy 2 line: all new words, 12 behind 15");
+        SecondRunChangesNothing(old, "policy 2 line");
+
+        // (d) another collector
+        JvmMergeResult zgc = Merge("-XX:+UseZGC");
+        foreach (string word in new[] { "UseG1GC", "G1UseAdaptiveIHOP", "InitiatingHeapOccupancyPercent", "G1ReservePercent", "MaxGCPauseMillis" })
+        {
+            Equal(false, zgc.AddedTokens.Any(token => JvmPolicy.XxKey(token) == word), "ZGC player: no " + word);
+        }
+        Equal(true, zgc.AddedTokens.Contains("-XX:Tier3CompileThreshold=250"), "ZGC player: translator words");
+        Equal(4, zgc.AddedTokens.Count(token => JvmPolicy.CodeSizeKeys.Contains(JvmPolicy.XxKey(token) ?? string.Empty)), "ZGC player: code sizes");
+        SecondRunChangesNothing(zgc, "ZGC player");
+        JvmMergeResult zgcAfterPolicy2 = Merge("-XX:G1ReservePercent=15 -XX:+UseZGC");
+        Equal(false, zgcAfterPolicy2.AddedTokens.Contains("-XX:G1ReservePercent=12"), "ZGC beside our old word: no G1 word");
+
+        // (e) any one of the four code sizes: none of ours
+        foreach (string key in JvmPolicy.CodeSizeKeys)
+        {
+            string theirs = $"-XX:{key}=400M";
+            JvmMergeResult own = Merge(theirs);
+            Equal(string.Join(' ', JvmPolicy.Flags.Where(flag => !JvmPolicy.CodeSizeKeys.Contains(flag.Key)).Select(flag => flag.Token)),
+                string.Join(' ', own.AddedTokens), $"own {key}: everything but the four code sizes");
+            Equal(true, own.NewJvmArgs.StartsWith(theirs + " ", StringComparison.Ordinal), $"own {key} kept");
+            SecondRunChangesNothing(own, "own " + key);
+        }
+
+        // (f) an own marking threshold, and an own reserve: theirs stay
+        JvmMergeResult threshold = Merge(Policy2Line + " -XX:InitiatingHeapOccupancyPercent=45");
+        Equal(false, threshold.AddedTokens.Contains("-XX:InitiatingHeapOccupancyPercent=80"), "own threshold: ours not added");
+        Equal(true, threshold.NewJvmArgs.StartsWith(Policy2Line + " -XX:InitiatingHeapOccupancyPercent=45 ", StringComparison.Ordinal),
+            "own threshold kept");
+        SecondRunChangesNothing(threshold, "own threshold");
+        Equal(false, Merge("-XX:G1ReservePercent=20").AddedTokens.Contains("-XX:G1ReservePercent=12"), "own reserve: ours not added");
+
+        // A player who switched G1 off gets no G1 word.
+        Equal(false, Merge("-XX:-UseG1GC").AddedTokens.Contains("-XX:G1ReservePercent=12"), "-UseG1GC: no G1 word");
+
+        // (g) quotes and spaces in paths stay byte for byte
+        const string paths = "-Djava.library.path=\"C:/Program Files/My Natives\"  '-Dkewz.dir=C:/a b/c' -XX:HeapDumpPath=\"D:\\\\x y\\\\d\"";
+        JvmMergeResult quoted = Merge(paths);
+        Equal(paths + " " + AllFlags, quoted.NewJvmArgs, "quoted paths untouched");
+        Equal(string.Join('|', PrismArgs.Split(paths)),
+            string.Join('|', PrismArgs.Split(quoted.NewJvmArgs).Take(PrismArgs.Split(paths).Count)), "quoted paths split as before");
+        SecondRunChangesNothing(quoted, "quoted paths");
+
+        // A policy 2 player through the real file edit: once, then nothing left to write; the old marker starts over.
+        PrismIniDocument global = PrismIniDocument.Parse(Fixture("prismlauncher.cfg"));
+        byte[] before = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(Fixture("instance-1.21.1.cfg"))
+            .Replace("\r\nOverrideJavaArgs=false\r\n", "\r\nOverrideJavaArgs=true\r\n", StringComparison.Ordinal)
+            .Replace("\r\nJvmArgs=\r\n", "\r\nJvmArgs=" + PrismIni.EncodeString(Policy2Line) + "\r\n", StringComparison.Ordinal));
+        byte[] after = Edit(before, global, desired);
+        Equal(Policy2Line + " " + Policy3Words, PrismIniDocument.Parse(after).GetGeneralString("JvmArgs"), "policy 2 instance.cfg gets policy 3");
+        Throws<InvalidDataException>(() => Edit(after, global, desired));
+
+        Directory.CreateDirectory(root);
+        DateTime now = new(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc);
+        JvmSettingsMarkerStore.Save(root,
+            new JvmSettingsMarker { PolicyVersion = 2, State = JvmMarkerState.Verified, Attempts = 2, LastAttemptUtc = now.AddMinutes(-1) }, now);
+        Equal(JvmLoopGuardVerdict.MayRestart,
+            JvmSettingsMarkerStore.Evaluate(JvmSettingsMarkerStore.Load(root, JvmPolicy.PolicyVersion), now),
+            "a policy 2 marker does not hold back policy 3");
+    }
+
     // ---- 6. Tier boundaries --------------------------------------------------------------------------------------------------
 
     private static void TestTierBoundaries()
@@ -298,7 +397,7 @@ internal static class JvmSettingsTests
         Equal(false, JvmPolicy.TierFor(16 * GiB).LowMemory, "a 16 GB PC is not low on memory");
         Equal(false, JvmPolicy.TierFor(8 * GiB).LowMemory, "below the minimum is its own message, not the low-memory one");
         Equal(10240, JvmPolicy.TierFor(15872UL * MiB).MaxMemAllocMiB, "a 16 GB PC reporting 15.5 GiB gets 10240");
-        Equal(2, JvmPolicy.PolicyVersion, "policyVersion 2");
+        Equal(3, JvmPolicy.PolicyVersion, "policyVersion 3");
     }
 
     // ---- 7. INST_JAVA_ARGS cross-check ---------------------------------------------------------------------------------------
@@ -434,9 +533,9 @@ internal static class JvmSettingsTests
         byte[] validationBytes = Fixture("instance-validation.cfg");
         string expectedValidation = Encoding.UTF8.GetString(validationBytes).Replace(
             "filecount=3,filesize=10M\"\r\n",
-            "filecount=3,filesize=10M -XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:G1ReservePercent=15 -XX:+UseStringDeduplication\"\r\n",
+            "filecount=3,filesize=10M " + string.Join(' ', JvmPolicy.Flags.Where(flag => !flag.IsGcLog).Select(flag => flag.Token)) + "\"\r\n",
             StringComparison.Ordinal);
-        Equal(expectedValidation, Encoding.UTF8.GetString(Edit(validationBytes, global, desired)), "Validation: GC group appended to the quoted value");
+        Equal(expectedValidation, Encoding.UTF8.GetString(Edit(validationBytes, global, desired)), "Validation: the flags appended to the quoted value");
 
         // Atomic apply with backups, last three kept, and the stale-file guard.
         string config = Path.Combine(root, "instance.cfg");

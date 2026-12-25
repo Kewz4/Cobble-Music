@@ -39,8 +39,17 @@ internal sealed partial class UpdateEngine
         // 1.2.22: decide lite/full first (never throws except for cancellation), so a mod lite keeps switched off
         // counts as installed and is not downloaded again; the switch itself runs after the pack is verified.
         _performancePlan = await PreparePerformancePlanAsync(target, checkOnly, token);
+        // 1.2.24: true Vulkan leaves first when it is not wanted any more or its lists changed, so everything below works on
+        // the plain standard set; while it stays, its jars and the ones it moved out are left alone.
+        _rendererPlan = PrepareRendererPlan(target);
+        bool repairBringsStandard = _rendererPlan.Leaves && !checkOnly && !await LeaveTrueVulkanAsync(token);
         string completion = await ConvergeFilesAsync(catalog, latest, target, state, checkOnly, token);
-        if (!checkOnly) await ApplyPerformancePlanAsync(_performancePlan, target, token);
+        if (!checkOnly)
+        {
+            await FinishRendererRepairAsync(repairBringsStandard, token);
+            await ApplyPerformancePlanAsync(_performancePlan, target, token);
+            await ApplyRendererPlanAsync(catalog, latest, token);
+        }
         Report(UpdatePhase.Complete, completion);
     }
 
@@ -65,6 +74,7 @@ internal sealed partial class UpdateEngine
             {
                 continue;
             }
+            if (IsOutForTrueVulkan(file.Path)) continue; // in the store on purpose
             if (!await MatchesLocalAsync(file, token) && !await IsSatisfiedByDisabledCopyAsync(file, token))
             {
                 needed.Add(file);
@@ -99,6 +109,8 @@ internal sealed partial class UpdateEngine
         var duplicates = needed.Count == 0
             ? await FindConflictingModsAsync(target, null, token) : new List<LegacyCleanupFile>();
         List<LegacyCleanupFile> retired = await FindRetiredOfficialFilesAsync(catalog, target, token);
+        retired.AddRange((await FindLeftRendererFilesAsync(catalog, target, token))
+            .Where(left => !retired.Any(known => known.Path.Equals(left.Path, StringComparison.OrdinalIgnoreCase))));
         if (needed.Count == 0 && seeds.Count == 0 && duplicates.Count == 0 && retired.Count == 0
             && sameIdentity && !corrective && !profileRevisionPending)
         {
@@ -115,7 +127,8 @@ internal sealed partial class UpdateEngine
         PathSafety.AssertNoReparsePointsOnTargetPath(_paths.LocalDataDirectory, work);
         string incoming = Path.Combine(work, "incoming");
         Directory.CreateDirectory(incoming);
-        Dictionary<RemoteRelease, List<ManifestFile>> groups = ChooseSourcingPlan(catalog, needed.Concat(seeds), token);
+        List<ManifestFile> stored = await StageFromStoreAsync(needed, incoming, token);
+        Dictionary<RemoteRelease, List<ManifestFile>> groups = ChooseSourcingPlan(catalog, needed.Except(stored).Concat(seeds), token);
         _log("Sourcing plan: " + string.Join(", ", groups.OrderBy(g => Version.Parse(g.Key.Manifest.Version))
             .Select(g => $"{g.Key.Manifest.Version} ({g.Key.Manifest.Payload!.Size / (1024 * 1024)} MiB payload, {g.Value.Count} files)"))
             + $"; {SourcingPlanBytes(groups) / (1024 * 1024)} MiB to download.");
@@ -225,7 +238,7 @@ internal sealed partial class UpdateEngine
                 .Concat(release.Manifest.LegacyCleanup);
             foreach (LegacyCleanupFile file in removed)
             {
-                if (shipped.Contains(file.Path) || PathSafety.IsOptionalPlayerMod(file.Path)) continue;
+                if (shipped.Contains(file.Path) || PathSafety.IsOptionalPlayerMod(file.Path) || IsLaidForTrueVulkan(file.Path)) continue;
                 if (!seen.Add(file.Path.ToUpperInvariant() + "\0" + file.Sha256.ToLowerInvariant())) continue;
                 string local = SafeLocal(file.Path);
                 if (!File.Exists(local) || new FileInfo(local).Length != file.Size) continue;
@@ -250,7 +263,13 @@ internal sealed partial class UpdateEngine
             string local = SafeLocal(file.Path);
             string staged = incoming is null ? local : PathSafety.CombineUnder(incoming, file.Path);
             string selected = File.Exists(staged) ? staged : local;
-            if (!File.Exists(selected))
+            if (IsOutForTrueVulkan(file.Path))
+            {
+                // Its jar lies in the store, but its mod id stays taken.
+                if (!await InStoreAsync(file, token)) continue;
+                selected = StoreLocal(file);
+            }
+            else if (!File.Exists(selected))
             {
                 // A lite-disabled copy still claims its mod id, so a stray enabled duplicate is still quarantined.
                 if (!await IsSatisfiedByDisabledCopyAsync(file, token)) continue;
@@ -262,6 +281,15 @@ internal sealed partial class UpdateEngine
             if (ids.TryGetValue(id, out string? existing))
                 throw new InvalidDataException($"Signed release has duplicate mod ID {id}: {existing}, {file.Path}");
             ids[id] = file.Path;
+        }
+        if (_rendererPlan is { Stays: true, Set: { } laid })
+        {
+            foreach (ManifestFile file in laid.Add)
+            {
+                paths.Add(file.Path);
+                string local = SafeLocal(file.Path);
+                if (await MatchesExactAsync(local, file.Size, file.Sha256, token) && ReadFabricModId(local) is { } id) ids[id] = file.Path;
+            }
         }
         var result = new List<LegacyCleanupFile>();
         string modRoot = Path.Combine(_paths.MinecraftDirectory, "mods");

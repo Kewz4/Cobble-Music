@@ -355,6 +355,7 @@ internal sealed partial class UpdateEngine
             file => file.Path,
             StringComparer.OrdinalIgnoreCase))
         {
+            if (IsLaidForTrueVulkan(identities.Key)) continue; // 1.2.24
             string target = PathSafety.CombineUnder(_paths.MinecraftDirectory, identities.Key);
             PathSafety.AssertNoReparsePointsOnTargetPath(_paths.MinecraftDirectory, target);
             if (!File.Exists(target) || Directory.Exists(target))
@@ -1138,11 +1139,12 @@ internal sealed partial class UpdateEngine
             if (IsRuntimeMutableSignedConfig(file.Path) && File.Exists(target)) continue;
             // 1.2.22: a mod lite keeps as <jar>.disabled with the exact signed bytes is installed, just switched off.
             if (await IsSatisfiedByDisabledCopyAsync(file, cancellationToken)) continue;
+            if (IsOutForTrueVulkan(file.Path)) continue; // 1.2.24: in the store while true Vulkan is laid
             await ValidateExactTargetAsync(target, file, "Adopted managed file changed before commit", cancellationToken);
         }
         foreach (string path in manifest.DeletePaths.Concat(manifest.DeletedFiles.Select(file => file.Path)))
         {
-            if (PathSafety.IsOptionalPlayerMod(path)) continue;
+            if (PathSafety.IsOptionalPlayerMod(path) || IsLaidForTrueVulkan(path)) continue;
             string target = PathSafety.CombineUnder(_paths.MinecraftDirectory, path);
             PathSafety.AssertNoReparsePointsOnTargetPath(_paths.MinecraftDirectory, target);
             if (File.Exists(target) || Directory.Exists(target))
@@ -1438,7 +1440,7 @@ internal sealed partial class UpdateEngine
         var emptiedParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (LegacyCleanupFile legacyFile in legacyCleanup)
         {
-            if (PathSafety.IsOptionalPlayerMod(legacyFile.Path)) continue;
+            if (PathSafety.IsOptionalPlayerMod(legacyFile.Path) || IsLaidForTrueVulkan(legacyFile.Path)) continue;
             string target = PathSafety.CombineUnder(_paths.MinecraftDirectory, legacyFile.Path);
             if (!File.Exists(target))
             {

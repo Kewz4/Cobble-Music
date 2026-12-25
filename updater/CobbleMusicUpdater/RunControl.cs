@@ -312,6 +312,8 @@ internal static class RunOutcomes
                 : "Couldn’t finish undoing the install. Check updater.log.");
         }
         progress?.Report(new UpdateProgress(UpdatePhase.Fallback, "Update stopped — your current pack was kept."));
+        // 1.2.24: the pinned bootstrap ignores this exit code and the game starts, so a start with true Vulkan is noted here too.
+        RendererNote.WriteBeforeStart(options, log);
         return 1;
     }
 }

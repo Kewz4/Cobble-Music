@@ -28,6 +28,10 @@ $script:LiteCriticalModIds = @('minecraft', 'java', 'fabricloader', 'fabric-load
 # Mods the server cannot do without unless a stand-in ships in the SAME release tree (mirrors LiteModGuard.RequiredWhenOff).
 # Jars passed with -ExtraModJars never count as the stand-in, so a release whose tree lacks the join fix is refused.
 $script:LiteRequiredWhenOff = @{ 'subtle_effects' = 'kewz_subtle_stub' }
+# Updater 1.2.24: a release may carry a second set of mods. Its jars lie in the payload under a root of their own (mirrors
+# RendererSetPolicy in the updater), so no updater ever lays them as part of the pack.
+$script:RendererSetPayloadRoot = 'z-renderer-sets/true_vulkan/'
+$script:MaximumRendererSetFiles = 200
 $script:ReservedReleaseMetadataAssetCount = 2
 $script:MaximumPublicReleaseCount = 499
 $script:ExactRetiredV1013SeedIdentities = @{
@@ -245,6 +249,7 @@ function Test-CobbleNeverDistributePath {
         $normalized -ieq 'config/zoomify.json' -or
         $normalized -ieq 'config/etf_warnings.json' -or
         $normalized -ieq 'config/sodium-fingerprint.json' -or
+        $normalized -ieq 'config/kewz-renderer.json' -or
         $normalized -ieq 'config/spark/activity.json' -or
         $normalized -ieq 'config/spark/tmp/about.txt' -or
         $normalized -ieq 'config/spark/tmp-client/about.txt' -or
@@ -863,6 +868,7 @@ function Assert-CobbleV1Manifest {
         throw 'Baselines with create-only defaults must require updater 1.2.6 or newer.'
     }
     Assert-CobblePerformanceProfilesManifest -Manifest $Manifest -FileSet $files -SeedFileSet $seedFiles | Out-Null
+    Assert-CobbleRendererSetsManifest -Manifest $Manifest -FileSet $files | Out-Null
     $payload = Get-CobbleOptionalPropertyValue $Manifest 'payload'
     Assert-CobblePayloadMetadata $payload
 
@@ -1184,6 +1190,7 @@ function Assert-CobbleDeltaManifest {
     Assert-CobbleLegacyCleanup -Entries @($legacyCleanup.Entries) -ForbiddenSets @($fullSet, $baseSet, $seedFiles) `
         -AllowedOverlapPaths $allowedCleanupOverlaps | Out-Null
     Assert-CobblePerformanceProfilesManifest -Manifest $Manifest -FileSet $fullSet -SeedFileSet $seedFiles | Out-Null
+    Assert-CobbleRendererSetsManifest -Manifest $Manifest -FileSet $fullSet | Out-Null
 
     return $true
 }
@@ -1287,8 +1294,10 @@ function Test-CobblePaginationHasNextPage {
 function Assert-CobblePayloadZipInventory {
     param(
         [Parameter(Mandatory)][string]$ZipPath,
-        [Parameter(Mandatory)][object[]]$ExpectedFiles,
-        [AllowEmptyCollection()][object[]]$ExpectedSeedFiles = @()
+        [AllowEmptyCollection()][Parameter(Mandatory)][object[]]$ExpectedFiles,
+        [AllowEmptyCollection()][object[]]$ExpectedSeedFiles = @(),
+        # Updater 1.2.24: the jars of the second set, named by their place in the payload.
+        [AllowEmptyCollection()][object[]]$ExpectedRendererFiles = @()
     )
 
     if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { throw "Payload ZIP was not found: $ZipPath" }
@@ -1317,6 +1326,14 @@ function Assert-CobblePayloadZipInventory {
             throw "Payload ZIP expected managed and seed files overlap: $($entry.path)"
         }
     }
+    $rendererKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $ExpectedRendererFiles) {
+        $path = [string]$entry.path
+        if (-not $path.StartsWith($script:RendererSetPayloadRoot, [StringComparison]::Ordinal)) { throw "Payload ZIP renderer file is outside its own root: $path" }
+        Assert-CobbleRendererSetPath -Path $path.Substring($script:RendererSetPayloadRoot.Length) -Context 'payload ZIP renderer file' | Out-Null
+        $key = Get-CobblePathKey $path
+        if (-not $rendererKeys.Add($key) -or -not $expectedByKey.TryAdd($key, $entry)) { throw "Payload ZIP renderer file is listed twice: $path" }
+    }
     $expectedEntries = @($expectedByKey.Values)
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $fileStream = [IO.File]::Open($ZipPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
@@ -1330,7 +1347,7 @@ function Assert-CobblePayloadZipInventory {
                 if ($declaredSeeds.ByKey.ContainsKey($key)) {
                     Assert-CobbleSeedPathPolicy -Path $path -Context 'payload ZIP seed entry' | Out-Null
                 }
-                else {
+                elseif (-not $rendererKeys.Contains($key)) {
                     Assert-CobbleManagedPath -Path $path -Context 'payload ZIP managed entry' | Out-Null
                 }
                 if (-not $seen.Add($key)) { throw "Payload ZIP contains a duplicate or case/Unicode-colliding entry: $path" }
@@ -1849,7 +1866,196 @@ function Assert-CobblePerformanceProfilesManifest {
     return $true
 }
 
+# ---- Updater 1.2.24: the second set of mods (rendererSets.true_vulkan) ---------------------------------------------------
+
+function Assert-CobbleRendererSetPath {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Context)
+    Assert-CobbleManagedPath -Path $Path -Context $Context | Out-Null
+    # Plain jars directly in mods/. Axiom belongs to the player, and the Subtle Effects join fix must stay on every PC.
+    if ($Path -cnotmatch '^mods/[^/]+\.jar$' -or $Path -imatch '^mods/(?:axiom|kewz-subtle-effects-stub)') {
+        throw "$Context must be a plain jar directly in mods/: $Path"
+    }
+    return $true
+}
+
+function Get-CobbleRendererSetList {
+    param([Parameter(Mandatory)]$Set, [Parameter(Mandatory)][string]$Side)
+    # Not Get-CobbleOptionalPropertyValue: PowerShell turns an empty list into $null on the way out of a function.
+    if ($Set -is [Collections.IDictionary]) {
+        if (-not $Set.Contains($Side)) { throw "The true_vulkan set has no '$Side' list." }
+        $value = $Set[$Side]
+    }
+    else {
+        $property = $Set.PSObject.Properties[$Side]
+        if ($null -eq $property) { throw "The true_vulkan set has no '$Side' list." }
+        $value = $property.Value
+    }
+    if ($null -eq $value) { throw "The '$Side' list of the true_vulkan set must not be null." }
+    return , @($value)
+}
+
+# Same rules as the updater's RendererSetPolicy: what is taken out is exactly this release's file (name, size, SHA-256); what
+# is put in is not a file the release lays itself, unless that one is taken out and has other bytes. Returns both lists.
+function ConvertTo-CobbleRendererSet {
+    param([Parameter(Mandatory)]$Set, [Parameter(Mandatory)]$FileSet)
+    $sides = @{}
+    foreach ($side in @('remove', 'add')) {
+        $entries = Get-CobbleRendererSetList -Set $Set -Side $side
+        if ($entries.Count -gt $script:MaximumRendererSetFiles) { throw "The '$side' list of the true_vulkan set is too long." }
+        $sides[$side] = ConvertTo-CobbleFileRecordSet -Entries $entries -Context "true_vulkan $side" -AllowEmpty
+        foreach ($record in $sides[$side].Entries) {
+            Assert-CobbleRendererSetPath -Path $record.path -Context "true_vulkan $side" | Out-Null
+            if ($record.size -le 0) { throw "true_vulkan $side lists an empty file: $($record.path)" }
+        }
+    }
+    if ($sides['add'].Entries.Count -eq 0) { throw 'The true_vulkan set puts nothing in.' }
+    foreach ($record in $sides['remove'].Entries) {
+        $key = Get-CobblePathKey $record.path
+        if (-not $FileSet.ByKey.ContainsKey($key)) { throw "true_vulkan takes out a file this release does not have: $($record.path)" }
+        $own = $FileSet.ByKey[$key]
+        if ($own.path -cne $record.path) { throw "true_vulkan takes out $($record.path), but this release names it $($own.path)" }
+        if (-not (Test-CobbleSameFileRecord -Left $own -Right $record)) {
+            throw "true_vulkan takes out $($record.path) with $($record.size) bytes $($record.sha256), but this release has $($own.size) bytes $($own.sha256)"
+        }
+    }
+    foreach ($record in $sides['add'].Entries) {
+        $key = Get-CobblePathKey $record.path
+        if ($FileSet.ByKey.ContainsKey($key) -and
+            (-not $sides['remove'].ByKey.ContainsKey($key) -or (Test-CobbleSameFileRecord -Left $FileSet.ByKey[$key] -Right $record))) {
+            throw "true_vulkan puts in a file this release already lays: $($record.path)"
+        }
+    }
+    return [pscustomobject]@{ Remove = @($sides['remove'].Entries); Add = @($sides['add'].Entries) }
+}
+
+# The mod id of a jar, or an empty string when it is not a Fabric mod. Reads only the jar's own fabric.mod.json.
+function Get-CobbleFabricModId {
+    param([Parameter(Mandatory)][string]$Path)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entry = $archive.GetEntry('fabric.mod.json')
+        if ($null -eq $entry -or $entry.Length -gt 1MB) { return '' }
+        $reader = [IO.StreamReader]::new($entry.Open(), [Text.UTF8Encoding]::new($false, $false))
+        try { $text = $reader.ReadToEnd().TrimStart([char]0xFEFF) } finally { $reader.Dispose() }
+    }
+    finally { $archive.Dispose() }
+    # Fabric Loader accepts raw line breaks inside strings; System.Text.Json does not.
+    $text = [regex]::Replace($text, '"(?:[^"\\]|\\.)*"', { param($match) [regex]::Replace($match.Value, '[\x00-\x1F]', ' ') })
+    $options = [Text.Json.JsonDocumentOptions]::new()
+    $options.AllowTrailingCommas = $true
+    $options.CommentHandling = [Text.Json.JsonCommentHandling]::Skip
+    try { $document = [Text.Json.JsonDocument]::Parse($text, $options) }
+    catch { throw "$([IO.Path]::GetFileName($Path)): fabric.mod.json could not be read ($($_.Exception.Message))" }
+    try {
+        $id = Get-CobbleJsonChild $document.RootElement 'id'
+        if ($null -eq $id -or $id.ValueKind -ne [Text.Json.JsonValueKind]::String) { return '' }
+        return $id.GetString()
+    }
+    finally { $document.Dispose() }
+}
+
+# Reads the lists a set is made from (TRUE-VULKAN-LISTS.json: "remove" and "add", each entry with file, size, sha256, and for
+# "add" the jar's source), checks every entry against this release and every jar against its own bytes, and returns the signed
+# section plus the files for the payload. Any difference stops the release.
+function Read-CobbleRendererSetList {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)]$FileSet,
+        # Folder the relative "source" paths start from. Default: the list's own folder or any folder above it.
+        [string]$SourceRoot,
+        # The release tree's mods folder: with it, two jars with the same mod id after the swap are refused.
+        [string]$ModsDirectory
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "The true Vulkan lists were not found: $Path" }
+    $listPath = (Resolve-Path -LiteralPath $Path).ProviderPath
+    try { $lists = [IO.File]::ReadAllText($listPath) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "The true Vulkan lists are not valid JSON: $listPath ($($_.Exception.Message))" }
+
+    $records = @{}
+    $sources = @{}
+    foreach ($side in @('remove', 'add')) {
+        $records[$side] = @(foreach ($entry in (Get-CobbleRendererSetList -Set $lists -Side $side)) {
+            foreach ($name in @('file', 'size', 'sha256')) {
+                if ($null -eq (Get-CobbleOptionalPropertyValue $entry $name)) { throw "An entry of the '$side' list has no '$name'." }
+            }
+            if ($side -eq 'add') { $sources[(Get-CobblePathKey ([string]$entry.file))] = [string](Get-CobbleOptionalPropertyValue $entry 'source') }
+            [pscustomobject]@{ path = [string]$entry.file; size = $entry.size; sha256 = ([string]$entry.sha256).ToLowerInvariant() }
+        })
+    }
+    $set = ConvertTo-CobbleRendererSet -Set ([pscustomobject]@{ remove = $records['remove']; add = $records['add'] }) -FileSet $FileSet
+
+    $files = @(foreach ($record in $set.Add) {
+        $source = $sources[(Get-CobblePathKey $record.path)]
+        if ([string]::IsNullOrWhiteSpace($source)) { throw "true_vulkan puts in $($record.path) without saying where the jar lies ('source')." }
+        $full = $null
+        if ([IO.Path]::IsPathFullyQualified($source)) { $full = [IO.Path]::GetFullPath($source) }
+        elseif (-not [string]::IsNullOrWhiteSpace($SourceRoot)) { $full = [IO.Path]::GetFullPath((Join-Path $SourceRoot $source)) }
+        else {
+            for ($folder = Split-Path -Parent $listPath; $folder; $folder = Split-Path -Parent $folder) {
+                $candidate = Join-Path $folder $source
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $full = [IO.Path]::GetFullPath($candidate); break }
+            }
+        }
+        if ($null -eq $full -or -not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "The jar for $($record.path) was not found: $source" }
+        $size = (Get-Item -LiteralPath $full).Length
+        $hash = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($size -ne $record.size -or $hash -cne $record.sha256) {
+            throw "The jar for $($record.path) is not the listed one: listed $($record.size) bytes $($record.sha256), found $size bytes $hash in $full"
+        }
+        [pscustomobject]@{ full = $full; path = $script:RendererSetPayloadRoot + $record.path; size = $record.size; sha256 = $record.sha256 }
+    })
+
+    if (-not [string]::IsNullOrWhiteSpace($ModsDirectory)) {
+        $gone = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($record in $set.Remove) { [void]$gone.Add([IO.Path]::GetFileName($record.path)) }
+        $owners = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        $jars = @(Get-ChildItem -LiteralPath $ModsDirectory -Filter '*.jar' -File | Where-Object { -not $gone.Contains($_.Name) } | Sort-Object Name | ForEach-Object FullName) +
+            @($files | ForEach-Object { $_.full })
+        foreach ($jar in $jars) {
+            $id = Get-CobbleFabricModId -Path $jar
+            if ($id.Length -eq 0) { continue }
+            if (-not $owners.TryAdd($id, [IO.Path]::GetFileName($jar))) {
+                throw "With true Vulkan laid, two jars would carry the mod id ${id}: $($owners[$id]) and $([IO.Path]::GetFileName($jar))"
+            }
+        }
+    }
+    $toEntry = { param($record) [ordered]@{ path = $record.path; size = $record.size; sha256 = $record.sha256 } }
+    return [pscustomobject]@{
+        Section = [ordered]@{ true_vulkan = [ordered]@{
+            remove = @($set.Remove | ForEach-Object { & $toEntry $_ })
+            add = @($set.Add | ForEach-Object { & $toEntry $_ })
+        } }
+        Files = $files
+    }
+}
+
+# Manifest-level check shared by the v1 and v2 assertions. It asks for no newer updater: 1.2.22 and 1.2.23 skip the section and
+# lay the standard set, and the Linux updater reports itself as 1.2.22, so a higher minimumUpdaterVersion would lock it out.
+function Assert-CobbleRendererSetsManifest {
+    param([Parameter(Mandatory)]$Manifest, [Parameter(Mandatory)]$FileSet)
+    if ($Manifest -is [Collections.IDictionary]) {
+        if (-not $Manifest.Contains('rendererSets')) { return $false }
+        $sets = $Manifest['rendererSets']
+    }
+    else {
+        $property = $Manifest.PSObject.Properties['rendererSets']
+        if ($null -eq $property) { return $false }
+        $sets = $property.Value
+    }
+    if ($null -eq $sets) { throw 'rendererSets must not be explicit JSON null.' }
+    $set = Get-CobbleOptionalPropertyValue $sets 'true_vulkan'
+    if ($null -eq $set) { return $false }
+    ConvertTo-CobbleRendererSet -Set $set -FileSet $FileSet | Out-Null
+    if ($null -eq (Get-CobbleOptionalPropertyValue $Manifest 'payload')) { throw 'A release with a true_vulkan set must have a payload that carries its jars.' }
+    return $true
+}
+
 Export-ModuleMember -Function @(
+    'Assert-CobbleRendererSetPath',
+    'ConvertTo-CobbleRendererSet',
+    'Read-CobbleRendererSetList',
+    'Assert-CobbleRendererSetsManifest',
     'Test-CobbleShaderSettingPath',
     'Get-CobbleLiteModListProblems',
     'Read-CobbleFabricModJar',

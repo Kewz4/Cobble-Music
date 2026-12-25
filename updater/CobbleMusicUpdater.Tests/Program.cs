@@ -50,6 +50,15 @@ internal static partial class Program
                 Console.WriteLine("# This computer: " + HardwareVerdict.StatusText(decision, decision.Mode));
                 return 0;
             }
+            if (args.Length is 2 or 4 && args[0] == "--renderer-e2e")
+            {
+                return await RendererEndToEndCliAsync(args); // 1.2.24 (RendererEndToEnd.cs)
+            }
+            if (args.Length == 1 && args[0] == "--renderer-sets")
+            {
+                await TestRendererSetsAsync(Path.Combine(tempRoot, "renderer-sets"));
+                return 0;
+            }
             if (args.Length == 2 && args[0] == "--sourcing-regression")
             {
                 TestPublishedFreshInstallSourcing(args[1]);
@@ -94,6 +103,7 @@ internal static partial class Program
             await TestConditionalKeyCollisionMigrationAsync(Path.Combine(tempRoot, "key-collision-migration"));
             await TestFtbForceCompleteKeyMigrationAsync(Path.Combine(tempRoot, "ftb-key-migration"));
             await TestPerformanceModeAsync(Path.Combine(tempRoot, "performance-mode")); // 1.2.22 lite mode (PerformanceModeTests.cs)
+            await TestRendererSetsAsync(Path.Combine(tempRoot, "renderer-sets")); // 1.2.24 true Vulkan (RendererSetTests.cs)
             await TestJournalCommitBoundaryAsync(Path.Combine(tempRoot, "journal"));
             await TestCrossVolumeTransactionRecoveryAsync(Path.Combine(tempRoot, "cross-volume"));
             await LockV2Tests.RunAsync(Path.Combine(tempRoot, "lock-v2")); // [lock-v2]

@@ -51,22 +51,32 @@ internal static class Program
             {
                 return JvmSettingsHelper.RunFromCommandLine(args);
             }
-            Func<CommandLine, IProgress<UpdateProgress>?, Task<int>> runWithJvmSettings =
-                (runOptions, runProgress) => JvmSettingsCoordinator.RunAfterUpdaterAsync(runOptions, runProgress, RunUpdaterAsync, Log);
             // --- 1.2.18 jvm track (end) ---
 
             CommandLine options = CommandLine.Parse(args);
             if (options.PrismPrelaunch && !options.NoUi)
             {
-                return UpdateStatusForm.Run(options, runWithJvmSettings);
+                return UpdateStatusForm.Run(options, RunForLaunchAsync);
             }
-            return runWithJvmSettings(options, null).GetAwaiter().GetResult();
+            return RunForLaunchAsync(options, null).GetAwaiter().GetResult();
         }
         catch (Exception exception)
         {
             Console.Error.WriteLine($"Kewz's Cobblemon Updater: {exception.Message}");
             return 1;
         }
+    }
+
+    // Everything one start does: the update, then the memory-settings step (1.2.18, may restart Prism and end this start),
+    // and last the note for a start with true Vulkan (1.2.24), so a start that never happens is not counted.
+    internal static async Task<int> RunForLaunchAsync(CommandLine options, IProgress<UpdateProgress>? progress)
+    {
+        int exitCode = await JvmSettingsCoordinator.RunAfterUpdaterAsync(options, progress, RunUpdaterAsync, Log);
+        if (exitCode == 0)
+        {
+            RendererNote.WriteBeforeStart(options, Log);
+        }
+        return exitCode;
     }
 
     internal static async Task<int> RunUpdaterAsync(CommandLine options, IProgress<UpdateProgress>? progress)
@@ -88,7 +98,8 @@ internal static class Program
             Log($"Resolved Minecraft directory: {paths.MinecraftDirectory}");
             // [lock-v2] Waits for, takes over from, or gives up on another holder; writes the owner record.
             using LockOwnership updateLock = await OperationLockV2.AcquireAsync(paths, options, run, progress, Log);
-            progress = updateLock.Track(progress);
+            var card = new ClosingSentenceProgress(updateLock.Track(progress)); // 1.2.24
+            progress = card;
             // [/lock-v2]
             // Recover before opening mutable local configuration. A corrupt
             // configuration must not conceal an interrupted file transaction.
@@ -98,6 +109,11 @@ internal static class Program
             // [/prestage]
             UpdaterConfiguration configuration = LocalStateStore.LoadConfiguration(paths);
             run.AllowOfflineLaunch = configuration.AllowOfflineLaunch; // [lock-v2]
+            // 1.2.24: the way back from true Vulkan needs no internet, so it comes before the release check.
+            if (!options.CheckOnly)
+            {
+                await new UpdateEngine(paths, configuration, Log, progress).LeaveTrueVulkanBeforeCheckAsync(run.Token);
+            }
             InstalledState installedState = LocalStateStore.LoadState(paths);
             using var releaseClient = new ReleaseClient(TimeSpan.FromSeconds(configuration.NetworkTimeoutSeconds));
             // 1.2.18 net track: log + retry notice + verified metadata cache.
@@ -114,6 +130,10 @@ internal static class Program
                 // Offline success is permitted only during the initial release check.
                 // 1.2.18 net track: HTTP status/rate-limit detail in the log and on the card.
                 Log($"Initial release check is unavailable ({ReleaseCheckDiagnostics.Describe(exception)}); offline launch is enabled, so starting the local pack without verifying updates.");
+                if (RendererChoice.WaitsForConnection(paths))
+                {
+                    card.Say(RendererText.NeedsConnection, RendererText.CouldNotLayDetail); // 1.2.24
+                }
                 Report(progress, UpdatePhase.Fallback, ReleaseCheckDiagnostics.FallbackCardMessage(exception));
                 return 0;
             }

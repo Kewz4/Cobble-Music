@@ -43,6 +43,11 @@ param(
     # Updater 1.2.22 lite mode: JSON file holding the performanceProfiles object ({"lite": {...}}). Requires the signed
     # stable updater channel to already serve 1.2.22 or newer; the release then requires updater 1.2.22.
     [string]$PerformanceProfileManifest,
+    # Updater 1.2.24, true Vulkan: JSON file with the two lists ("remove" and "add" with file, size, sha256 and, for "add",
+    # source). Relative sources start from the list's folder or any folder above it, or from -RendererSetsSourceRoot. The jars
+    # travel in the payload; the release asks for no newer updater, older ones simply keep laying the standard set.
+    [string]$RendererSetsPath,
+    [string]$RendererSetsSourceRoot,
     [string]$SeedTemplateDir,
     [string]$LegacyCleanupManifest,
 
@@ -550,8 +555,11 @@ function Split-ReleaseFile([string]$Source, [string]$DestinationRoot, [int64]$Ch
 
 function New-PayloadParts(
     [object[]]$PayloadFiles,
-    [object[]]$PayloadSeedFiles = @()
+    [object[]]$PayloadSeedFiles = @(),
+    [object[]]$PayloadRendererFiles = @()
 ) {
+    $releaseFiles = $PayloadFiles
+    $PayloadFiles = @($PayloadFiles) + @($PayloadRendererFiles)
     if ($PayloadFiles.Count -eq 0) {
         Assert-CobbleReleaseAssetCount -PayloadPartCount 0 | Out-Null
         return [pscustomobject]@{ Payload = $null; Parts = @(); Size = 0 }
@@ -588,8 +596,8 @@ function New-PayloadParts(
             if ($LASTEXITCODE -ne 0) { throw "7-Zip failed with exit code $LASTEXITCODE" }
         }
         finally { Pop-Location }
-        Assert-CobblePayloadZipInventory -ZipPath $payloadPath -ExpectedFiles $PayloadFiles `
-            -ExpectedSeedFiles $PayloadSeedFiles | Out-Null
+        Assert-CobblePayloadZipInventory -ZipPath $payloadPath -ExpectedFiles $releaseFiles `
+            -ExpectedSeedFiles $PayloadSeedFiles -ExpectedRendererFiles $PayloadRendererFiles | Out-Null
     }
     catch {
         if (Test-Path -LiteralPath $payloadPath -PathType Leaf) {
@@ -1188,6 +1196,14 @@ try {
             }
         }
     }
+    # The same for true Vulkan: a source instance that has it laid would publish its jars as the pack for everyone.
+    $sourceRendererState = Join-Path $SourceMinecraftDir 'cobble-music-updater\renderer-state.json'
+    if (Test-Path -LiteralPath $sourceRendererState -PathType Leaf) {
+        $sourceRenderer = Read-JsonFile -Path $sourceRendererState -Description 'Source true Vulkan record'
+        if ([string](Get-CobbleOptionalPropertyValue $sourceRenderer 'active') -cne 'standard') {
+            throw "The source instance has true Vulkan laid ($sourceRendererState). Set config\kewz-renderer.json to standard and start it once, or use the release tree."
+        }
+    }
     $disabledSourceJars = @($sourceFiles | Where-Object { ([string]$_.path) -imatch '^mods/[^/]+\.jar\.disabled$' })
     if ($disabledSourceJars.Count -gt 0) {
         throw "The source tree contains disabled mod jars, which would be published as the pack's mods: $(@($disabledSourceJars | ForEach-Object { $_.path }) -join ', ')"
@@ -1254,6 +1270,16 @@ try {
         $performanceLite = $performanceProfiles['lite']
         if ($null -ne $performanceLite) {
             Write-Host "Lite profile $($performanceLite['revisionId']): $(@($performanceLite['disabledMods']).Count) mods, $(@($performanceLite['removedPackIds']).Count) pack ids, $(@($performanceLite['settings']).Count) settings; lines: processor below $($performanceLite['detection']['cpuSingleThreadBelow']), graphics below $($performanceLite['detection']['gpuScoreBelow'])."
+        }
+    }
+    $rendererSet = $null
+    if (-not [string]::IsNullOrWhiteSpace($RendererSetsPath)) {
+        $rendererSet = Read-CobbleRendererSetList -Path $RendererSetsPath -FileSet $currentSet -SourceRoot $RendererSetsSourceRoot `
+            -ModsDirectory (Join-Path $SourceMinecraftDir 'mods')
+        $rendererLists = $rendererSet.Section['true_vulkan']
+        Write-Host "True Vulkan set: $(@($rendererLists['remove']).Count) mods out, $(@($rendererLists['add']).Count) mods in ($([Math]::Round((@($rendererSet.Files | ForEach-Object { $_.size }) | Measure-Object -Sum).Sum / 1MB, 1)) MiB in the payload)."
+        if ([Version][string](Get-PinnedUpdaterPin).Version -lt [Version]'1.2.24') {
+            Write-Host 'Note: the signed stable channel serves an updater older than 1.2.24. Players get this release, but nobody is offered true Vulkan until 1.2.24 is out.'
         }
     }
     # Players run whatever the signed stable channel names. A release that needs a newer updater than the channel
@@ -1354,7 +1380,11 @@ try {
 
     New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
     Assert-Under $OutputRoot $ReleaseOutputRoot
-    $payloadResult = New-PayloadParts -PayloadFiles $archiveFiles -PayloadSeedFiles @($seedSet.Entries)
+    $rendererFiles = @(if ($null -ne $rendererSet) { $rendererSet.Files })
+    if ($rendererFiles.Count -gt 0 -and $archiveFiles.Count -eq 0) {
+        throw 'A release with a true Vulkan set needs at least one changed file or default: older updaters refuse a payload in a deletion-only release.'
+    }
+    $payloadResult = New-PayloadParts -PayloadFiles $archiveFiles -PayloadSeedFiles @($seedSet.Entries) -PayloadRendererFiles $rendererFiles
 
     $manifest = if ($FullBaseline) {
         [ordered]@{
@@ -1396,6 +1426,9 @@ try {
     if ($null -ne $performanceProfiles) {
         $manifest['performanceProfiles'] = $performanceProfiles
     }
+    if ($null -ne $rendererSet) {
+        $manifest['rendererSets'] = $rendererSet.Section
+    }
 
     if ($FullBaseline) {
         Assert-CobbleV1Manifest -Manifest ([pscustomobject]$manifest) | Out-Null
@@ -1432,6 +1465,7 @@ This release is a signed update payload for the Kewz's Cobblemon Prism updater.
 - First-install player-owned defaults: $($seedSet.Entries.Count)
 - Optional Axiom artifacts: $($optionalAxiomSources.Count)
 - Exact signed-base deletions: $($deletedFiles.Count)
+- True Vulkan set: $(if ($null -eq $rendererSet) { 'none' } else { "$(@($rendererSet.Section['true_vulkan']['remove']).Count) mods out, $($rendererFiles.Count) in" })
 - Payload size: $($payloadResult.Size) bytes
 - Parts: $($payloadResult.Parts.Count), each at most $ChunkSizeMiB MiB
 - Source: reviewed canonical client snapshot supplied to this command

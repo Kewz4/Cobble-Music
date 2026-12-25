@@ -324,6 +324,11 @@ internal sealed partial class UpdateEngine
         public string BackupDirectory = "";
         public string StagingDirectory = "";
         public readonly List<string> Changes = [];
+        // 1.2.24: true Vulkan uses the same transaction with its own words on the card, and keeps the backup when a file
+        // that is not the pack's own had to move.
+        public string Message = "Switching performance mode…";
+        public string? Detail;
+        public bool KeepBackup;
     }
 
     private async Task ApplyPerformancePlanCoreAsync(PerformancePlan plan, UpdateManifest target, CancellationToken token)
@@ -387,7 +392,7 @@ internal sealed partial class UpdateEngine
         // "filesApplied" (the same state in both snapshots makes the forward check the deciding one).
         transaction.Journal = new TransactionJournal { PreviousState = state, NextState = state };
         await TransactionStore.SaveAsync(_paths, transaction.Journal, token);
-        Report(UpdatePhase.Applying, "Switching performance mode…");
+        Report(new UpdateProgress(UpdatePhase.Applying, transaction.Message) { Detail = transaction.Detail });
         return transaction.Journal;
     }
 

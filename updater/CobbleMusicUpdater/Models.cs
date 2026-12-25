@@ -138,6 +138,11 @@ internal sealed class UpdateManifest
     // every PC runs the full pack. Updaters before 1.2.22 do not know this property and skip it, so the
     // publisher and ManifestParser require minimumUpdaterVersion 1.2.22 whenever it is present.
     public PerformanceProfiles? PerformanceProfiles { get; set; }
+    // Updater 1.2.24: signed second set of mods (only "true_vulkan" today). Absent or null means the release has just its
+    // standard set. Older updaters and the Linux updater skip this property and lay the standard set (RendererSets.cs).
+    public RendererSets? RendererSets { get; set; }
+    // Why the set of this release was dropped, for the log; null when it is sound or absent. Never read from JSON.
+    internal string? RendererSetProblem { get; set; }
 }
 
 internal sealed class ManifestBase

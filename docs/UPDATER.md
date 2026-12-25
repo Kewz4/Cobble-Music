@@ -186,6 +186,51 @@ shader profiles; the updater refuses such targets. The invariants:
   rejects the release ("requires updater 1.2.22") when the floor is 1.2.22, so the stable channel must serve 1.2.22
   before such a release is published (the publisher refuses otherwise).
 
+Updater 1.2.24 adds **true Vulkan** (Kewz, 2026-12-23: "I asked for true Vulkan on launch."): before the game starts it
+lays one of two sets of mods, `standard` or `true_vulkan`. The second set is the same release with some jars taken out
+and some put in; both lists stand in the signed manifest and change per release without an updater release:
+
+```json
+"rendererSets": { "true_vulkan": {
+    "remove": [ { "path": "mods/<jar of this release>.jar", "size": 1, "sha256": "..." } ],
+    "add":    [ { "path": "mods/<jar put in instead>.jar", "size": 1, "sha256": "..." } ] } }
+```
+
+- **Choice.** The game writes `config/kewz-renderer.json`: `{"renderer": "true_vulkan"}` or `{"renderer": "standard"}`. The
+  updater reads it before each start; missing, unreadable or any other word means standard. The file is never part of a
+  release or an `.mrpack` (it would switch every player). Light mode wins over true Vulkan.
+- **Offer.** `cobble-music-updater/capabilities.json` holds `rendererSets` (`["true_vulkan"]` when the installed release
+  carries the set and light mode is off, else `[]`), `active` (what lies in `mods/` for this start) and `lastResult`
+  (`null`, or `what` and `at`; `what` is `laid`, `returned`, `went_back` or `failed`). The game shows its button only when
+  the file names the set. A release that never had a set writes no such file.
+- **Files.** The jars of `add` travel in every payload that carries the set, under `z-renderer-sets/true_vulkan/mods/`, so
+  no updater lays them as part of the pack. Jars that are not in `mods/` lie in `cobble-music-updater/renderer-store/`,
+  named by their SHA-256. A set comes from that store, else from a payload this PC still has, else by downloading only the
+  payload parts that hold it (the zip is read through its parts; the root sorts last, beside the zip's index).
+- **Moves.** One journaled transaction each way, on the lite-mode machinery; `renderer-state.json` records what was moved
+  and is written inside it. Everything both directions need is checked in the store before the first jar leaves `mods/`.
+  While true Vulkan is laid, convergence does not miss the jars that were taken out, repairs nothing of the set as a
+  leftover, and still quarantines a second copy of any mod id of either side; the last step repairs the set itself. When
+  the lists change, the standard set comes back first, the release is installed as always, and the new lists are laid. A
+  lost or damaged record counts as standard: convergence takes the standard jars back out of the store and removes exact
+  copies of the set's jars, so the two sets never mix.
+- **Way back.** The very last step before a start with true Vulkan writes `true-vulkan-trying.json` (`at`, `attempt`,
+  `release`); our mod in the set deletes it at the title screen. Still there at the next start: with a crash report or an
+  `hs_err_pid*.log` younger than the note the updater goes back at once; without one the game may have been closed while it
+  loaded, so it gets one more try and the updater goes back after that. Going back lays the standard set, sets the choice to
+  standard, deletes the note, records `went_back` and says "True Vulkan did not start last time, so the normal version is
+  back." It happens before the release check, from the store, so it also works without internet. The note is written after
+  the memory-settings step, so a start that step cancels is not counted.
+- **Errors.** Anything that goes wrong while the set is laid or repaired is undone, ends with the standard set and a start,
+  is recorded as `failed` and tried again next time.
+- **Unsound lists.** The publisher refuses them. Should one get into a release anyway, the updater drops the whole set, says
+  so in `updater.log` and installs the release with its standard set: an extra never keeps anybody from playing.
+- **Compatibility.** The section asks for **no** newer updater. 1.2.22 and 1.2.23 skip it and lay the standard set (proven
+  with their unchanged sources), and the Linux updater reports itself as 1.2.22, so a floor above 1.2.22 would lock it out.
+  `$PinnedUpdaterVersion` in `tools/CobbleMusicRelease.Core.psm1` keeps that ceiling.
+- **Checks.** `CobbleMusicUpdater.Tests --renderer-sets` runs only these tests. `CobbleMusicUpdater.Tests --renderer-e2e
+  <new folder> [<staged release> <staged release>]` plays ten whole starts of a made-up instance.
+
 Network trouble, GitHub rate limiting, a missing release, or invalid remote
 content leaves the last known-good local pack unchanged and lets Prism launch.
 A run that ends **Blocked** (local recovery needs attention, an integrity or
@@ -299,15 +344,18 @@ signed `modpack-v<version>` release format.
 ## Recommended Java memory settings (1.2.18)
 
 After a successful (or offline-fallback) pre-launch run, the updater checks the
-instance's Java settings against policy version 1, which is compiled into the
+instance's Java settings against policy version 3, which is compiled into the
 exe (`updater/CobbleMusicUpdater/JvmSettings/JvmPolicy.cs`): a heap floor by
-physical RAM (below 11 GiB nothing changes; 7168 / 8192 / 10000 / 12288 MB for
-the 16 / 24 / 32 / 48+ GB classes, Xms `min(4096, Xmx/2)`) and five JVM
-arguments (`-XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:G1ReservePercent=15
--XX:+UseStringDeduplication` and a rotated `logs/gc.log`). It acts only when
-something is missing; the player's own value always wins for every key, any
-player-chosen collector suppresses the whole GC group, and a higher player heap
-is never lowered.
+physical RAM (below 11 GiB nothing changes; 8192 / 10240 / 12288 MB for the
+12 / 16 / 24+ GB classes, Xms `min(4096, Xmx/2)`) and a list of JVM arguments
+(G1 with later marking and a 12 % reserve, an earlier quick translator, a
+512 MB code cache and a rotated `logs/gc.log`; the exact words are in
+`JvmPolicy.Flags`). It acts only when something is missing; the player's own
+value wins for every key, any player-chosen collector suppresses the GC group
+(a lone `-XX:+UseG1GC` still gets the G1-only words), the four code cache sizes
+are added only when the line has none of them, and a higher player heap is never
+lowered. The one value of an earlier policy that changed
+(`G1ReservePercent=15`) stays in the line; the new one goes behind it and wins.
 
 Prism rewrites `instance.cfg` from memory whenever a launch starts or a game
 starts or stops, so the file can only be edited while `prismlauncher.exe` is not
@@ -737,6 +785,24 @@ disabled jars can never become the pack. Before publishing, `CobbleMusicUpdater.
 updater's own validation, prints every setting's current value, writes the filtered Packed Packs profiles a lite PC
 will get, checks the tree's mod jars against the signed manifest, runs `LiteModGuard` over the tree plus the extra
 jars (for example the join fix before it is in the tree), and prints the verdict for Jim, DONGLORD9000 and Kewz's PC.
+
+### True Vulkan lists (updater 1.2.24)
+
+Pass the lists with `-RendererSetsPath <lists.json>`. The file has the form of `TRUE-VULKAN-LISTS.json`: `remove` and `add`,
+each entry with `file`, `size` and `sha256`, and for `add` also `source`, the jar itself. A relative `source` is looked for
+from the list's own folder upwards, or from `-RendererSetsSourceRoot`; other fields are ignored.
+
+```powershell
+.\tools\Publish-CobbleMusicRelease.ps1 -Version 1.0.81 -BaseVersion 1.0.80 -SourceMinecraftDir $source `
+  -RendererSetsPath <hub>\project-k\orion\true-vulkan-20261222\TRUE-VULKAN-LISTS.json
+```
+
+`Read-CobbleRendererSetList` stops the release on any difference: a file to take out that is not exactly this release's file
+(name, size, SHA-256), a jar to put in whose bytes are not the listed ones, a jar the release already lays, anything that is
+not a plain jar in `mods/`, or two jars that would carry the same mod id after the swap. The jars go into the payload of
+every release that passes the parameter; a later release without it brings everybody back to the standard set. The manifest
+is checked again after signing and at `-ResumePublish`. The publisher refuses a source instance that has true Vulkan laid.
+Publish updater 1.2.24 first: until the stable channel serves it nobody is offered the set (the publisher says so).
 
 ## Publish a pack update
 
