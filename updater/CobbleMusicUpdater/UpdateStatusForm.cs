@@ -328,7 +328,41 @@ internal sealed class UpdateStatusForm : Form
     protected override void OnShown(EventArgs eventArgs)
     {
         base.OnShown(eventArgs);
+        PerformanceQuestion.Window = AskOnCardAsync; // 1.2.26
         _ = StartUpdateAsync();
+    }
+
+    // 1.2.26: the question before low performance mode, in a window of its own in front of the card. Called from the update's own thread.
+    private Task<PerformanceAnswer> AskOnCardAsync(CancellationToken token)
+    {
+        var answer = new TaskCompletionSource<PerformanceAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        BeginInvoke(() =>
+        {
+            try
+            {
+                var question = new PerformanceQuestionForm(PerformanceQuestionText.ForWindows());
+                CancellationTokenRegistration stop = token.Register(() =>
+                {
+                    try { BeginInvoke(() => question.Finish(PerformanceAnswer.None)); }
+                    catch (InvalidOperationException) { } // the card is gone, and its question with it
+                });
+                question.FormClosed += (_, _) =>
+                {
+                    stop.Dispose();
+                    answer.TrySetResult(question.Answer);
+                };
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    WindowState = FormWindowState.Normal; // a question behind a minimized card would never be seen
+                }
+                question.Show(this);
+            }
+            catch (Exception exception)
+            {
+                answer.TrySetException(exception);
+            }
+        });
+        return answer.Task;
     }
 
     protected override void OnHandleCreated(EventArgs eventArgs)
@@ -578,6 +612,7 @@ internal sealed class UpdateStatusForm : Form
     {
         if (disposing)
         {
+            PerformanceQuestion.Window = null; // 1.2.26
             _closeTimer.Dispose();
             _failureCloseTimer?.Dispose(); // [lock-v2]
         }
@@ -726,14 +761,16 @@ internal sealed class UpdateStatusForm : Form
 
     // Kewz's report: the borderless card could not be moved. Synthesizing the native
     // non-client drag moves the whole window exactly like a title bar.
-    private void BeginWindowDrag(object? sender, MouseEventArgs eventArgs)
+    private void BeginWindowDrag(object? sender, MouseEventArgs eventArgs) => DragWindow(this, eventArgs);
+
+    internal static void DragWindow(Form window, MouseEventArgs eventArgs)
     {
-        if (eventArgs.Button != MouseButtons.Left || !IsHandleCreated)
+        if (eventArgs.Button != MouseButtons.Left || !window.IsHandleCreated)
         {
             return;
         }
         ReleaseCapture();
-        _ = SendMessage(Handle, WindowMessageNonClientLeftButtonDown, new IntPtr(HitTestCaption), IntPtr.Zero);
+        _ = SendMessage(window.Handle, WindowMessageNonClientLeftButtonDown, new IntPtr(HitTestCaption), IntPtr.Zero);
     }
 
     [DllImport("user32.dll")]
@@ -742,7 +779,7 @@ internal sealed class UpdateStatusForm : Form
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr windowHandle, int message, IntPtr wParam, IntPtr lParam);
 
-    private static GraphicsPath CreateRoundedPath(Rectangle bounds, int radius)
+    internal static GraphicsPath CreateRoundedPath(Rectangle bounds, int radius)
     {
         int diameter = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
         var path = new GraphicsPath();

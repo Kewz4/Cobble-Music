@@ -186,6 +186,15 @@ shader profiles; the updater refuses such targets. The invariants:
   rejects the release ("requires updater 1.2.22") when the floor is 1.2.22, so the stable channel must serve 1.2.22
   before such a release is published (the publisher refuses otherwise).
 
+Updater 1.2.26 **asks before low performance mode** (Kewz, 2026-12-25: "add a button, that says in the intaller, we have
+detected that modpack will run better on low perfomance mode for you, would you like to enable it or try with full first?"):
+when `performance-mode.txt` says `mode=auto` and the check says lite, a window in front of the card asks once, before anything
+is downloaded, with two buttons (Spanish on a Spanish Windows). The answer becomes the mode line, `mode=lite` or `mode=full`,
+so nobody is asked twice; whoever had low performance mode by itself is asked at the next start. Without a window (`--no-ui`),
+or without an answer (closed, five minutes), everything is as before: low performance mode for this start, nothing written,
+asked again next time. Code: `PerformanceQuestion.cs`, `PerformanceQuestionForm.cs`; tests: `--performance-question`; pictures
+of the real window: `CobbleMusicUpdater.Tests.exe --question-pictures <folder>`.
+
 Updater 1.2.25 makes **true Vulkan the default** (Kewz, 2026-12-25: "I said true Vulkan default. From start for everyone."): a
 player without `config/kewz-renderer.json` gets it at the very first start, when the release offers the set, light mode is off,
 no earlier try went back, the Ultimate look (OpenGL only) is not on, and the best real graphics card (NVIDIA, AMD or Intel, present

@@ -177,6 +177,8 @@ internal sealed partial class UpdateEngine
             try
             {
                 (mode, status) = await DecideAutomaticallyAsync(lite.Detection, checkOnly, token);
+                // 1.2.26: no PC gets low performance mode any more without having been asked, when somebody is there to answer.
+                if (mode == PerformanceMode.Lite && !checkOnly) (mode, status) = await AskBeforeLiteAsync(modeFile, status, token);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -197,6 +199,24 @@ internal sealed partial class UpdateEngine
                 ? lite.DisabledMods.ToHashSet(StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         };
+    }
+
+    // The player's answer replaces the automatic pick from now on: it is written as the mode line, exactly as if the player had typed it.
+    private async Task<(PerformanceMode Mode, string Status)> AskBeforeLiteAsync(string modeFile, string status, CancellationToken token)
+    {
+        if (PerformanceQuestion.Window is null) return (PerformanceMode.Lite, status);
+        _progress?.Report(new UpdateProgress(UpdatePhase.Checking, PerformanceQuestionText.ForWindows().Title) { Detail = "" });
+        PerformanceAnswer answer = await PerformanceQuestion.AskAsync(_log, token);
+        if (answer == PerformanceAnswer.None) return (PerformanceMode.Lite, status);
+        PerformanceMode mode = answer == PerformanceAnswer.Full ? PerformanceMode.Full : PerformanceMode.Lite;
+        string word = mode == PerformanceMode.Full ? "full" : "lite";
+        if (!PerformanceModeFile.WriteMode(modeFile, word, status, _log))
+        {
+            _log("Performance check: the answer counts for this start; it could not be saved, so the question comes again next time.");
+            return (mode, status);
+        }
+        _log($"Performance mode: {word.ToUpperInvariant()} (the player's answer, saved in cobble-music-updater/{PerformanceModeFile.FileName}).");
+        return (mode, $"the player was asked and chose {(mode == PerformanceMode.Full ? "the full pack" : "low performance mode")}. Picked: {word}.");
     }
 
     // Table lookup, no measurement (round 2). Re-decided automatically only when the hardware fingerprint (processor
