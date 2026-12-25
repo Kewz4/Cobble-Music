@@ -11,6 +11,26 @@ using CobbleMusicUpdater;
 // named PCs from their real Windows strings. Read-only apart from the preview folder.
 internal static partial class Program
 {
+    // 1.2.27: --check-light-true-vulkan <manifest.json> <the release's mods folder> <folder with the jars of true Vulkan>
+    // The updater's own guard over the jars a PC in light mode has while true Vulkan is laid, and what both lists share. Reads only.
+    private static int CheckLightWithTrueVulkan(string manifestPath, string modsDirectory, string setDirectory)
+    {
+        UpdateManifest manifest = JsonSerializer.Deserialize<UpdateManifest>(File.ReadAllBytes(manifestPath), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+            ?? throw new InvalidDataException("manifest is empty");
+        RendererSet set = manifest.RendererSets?.TrueVulkan ?? throw new InvalidDataException("the release has no true Vulkan");
+        LitePerformanceProfile lite = manifest.PerformanceProfiles?.Lite ?? throw new InvalidDataException("the release has no light mode");
+        var off = lite.DisabledMods.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var gone = set.Remove.Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        string[] shared = off.Where(path => gone.Contains(path) || set.Add.Any(file => file.Path.Equals(path, StringComparison.OrdinalIgnoreCase))).ToArray();
+        Console.WriteLine($"light mode switches {off.Count} off, true Vulkan takes {gone.Count} out and puts {set.Add.Count} in; in both lists: {(shared.Length == 0 ? "none" : string.Join(", ", shared))}");
+        var enabled = Directory.GetFiles(modsDirectory, "*.jar").Where(path => !off.Contains("mods/" + Path.GetFileName(path)) && !gone.Contains("mods/" + Path.GetFileName(path)))
+            .Concat(set.Add.Select(file => Path.Combine(setDirectory, Path.GetFileName(file.Path)))).Select(path => (Path.GetFileName(path)!, path)).ToList();
+        List<string> problems = LiteModGuard.Check(enabled, off.Select(path => (Path.GetFileName(path)!, Path.Combine(modsDirectory, Path.GetFileName(path)!))).ToList());
+        foreach (string problem in problems) Console.WriteLine("PROBLEM: " + problem);
+        Console.WriteLine($"{enabled.Count} mods stay on; the guard {(problems.Count == 0 ? "has no objection" : "would refuse light mode's list")}");
+        return problems.Count == 0 ? 0 : 1;
+    }
+
     private static int CheckPerformanceProfile(string manifestPath, string profilePath, string seedDirectory, string profileDirectory, string previewDirectory,
         string[] extraMods)
     {

@@ -326,9 +326,9 @@ internal static class RendererChoice
 
 internal sealed class RendererResult
 {
-    // "laid": true Vulkan was put in. "returned": the normal version was put back because it was chosen (or light mode is
-    // on, or the release has no set). "went_back": true Vulkan did not reach the title screen. "failed": it could not be
-    // put in, the normal version starts and it is tried again next time.
+    // "laid": true Vulkan was put in. "returned": the normal version was put back because it was chosen (or the release has
+    // no set). "went_back": true Vulkan did not reach the title screen. "failed": it could not be put in, the normal
+    // version starts and it is tried again next time.
     public string What { get; set; } = "";
     public string At { get; set; } = "";
 
