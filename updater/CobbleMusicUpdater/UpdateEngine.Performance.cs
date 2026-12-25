@@ -570,6 +570,7 @@ internal sealed partial class UpdateEngine
             string disabledLocal = SafeLocal(disabled);
             bool jarExists = File.Exists(jarLocal);
             bool disabledExists = File.Exists(disabledLocal);
+            if (!jarExists && !disabledExists && IsOutForTrueVulkan(path)) continue; // 1.2.27: out already, with true Vulkan
             if (!jarExists && disabledExists && await MatchesExactAsync(disabledLocal, signed.Size, signed.Sha256, token))
             {
                 changed |= SetModEntry(next, entry, signed, PerformanceLedgerStore.Disabled);
@@ -648,6 +649,9 @@ internal sealed partial class UpdateEngine
         {
             string jar = SafeLocal(path);
             string source = File.Exists(jar) ? jar : jar + ".disabled";
+            // 1.2.27: a jar that true Vulkan has taken out lies in its store.
+            if (!File.Exists(source) && IsOutForTrueVulkan(path))
+                source = StoreLocal(target.Files.First(file => file.Path.Equals(path, StringComparison.OrdinalIgnoreCase)));
             if (File.Exists(source)) off.Add((Path.GetFileName(path), source));
             else problems.Add($"{Path.GetFileName(path)} is not on this computer, so its dependencies cannot be checked");
         }

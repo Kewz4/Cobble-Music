@@ -48,7 +48,7 @@ internal static partial class Program
         }
         await RunRendererEndToEndAsync(Path.Combine(root, "end-to-end"), [], line => { });
         Console.WriteLine("True Vulkan checks passed: signed lists, choice, note once/twice/crash/offline, damaged and missing jars, only the needed "
-            + "payload parts, update while laid, light mode, power cuts at every step both ways, releases without the set, lost records, window texts, whole starts, true Vulkan as the default.");
+            + "payload parts, update while laid, light mode together with it in every order, power cuts at every step both ways, releases without the set, lost records, window texts, whole starts, true Vulkan as the default.");
     }
 
     // ---- rules --------------------------------------------------------------------------------------------------------
@@ -532,14 +532,50 @@ internal static partial class Program
         await StartGameAsync(f, pc: big);
         Equal(false, File.Exists(File_(f)), "a release without the set: nothing is written");
         SameFolder(f, trueVulkan: false, "a release without the set");
-        f = New("light");
-        Directory.CreateDirectory(f.Paths.InstallationDirectory);
-        var lite = new LitePerformanceProfile { RevisionId = "lite-tv-v1", Detection = RecommendedLines, DisabledMods = [TvSparkles] };
-        PublishRenderer(f, "1.0.84", lite: lite);
-        File.WriteAllText(PerformanceModeFile.PathFor(f.Paths), "mode=lite\r\n");
-        await StartGameAsync(f, pc: big);
-        Equal(false, File.Exists(File_(f)), "light mode: nothing is written");
-        Equal(false, RendererLedgerStore.Load(f.Paths, _ => { }).IsTrueVulkan, "light mode stays the normal version");
+        // 1.2.27: light mode is no exception; the line for the card's memory stays.
+        async Task<RendererFixture> LightAsync(string name, PerformanceEnvironment pc)
+        {
+            RendererFixture made = New(name);
+            Directory.CreateDirectory(made.Paths.InstallationDirectory);
+            var lite = new LitePerformanceProfile { RevisionId = "lite-tv-v1", Detection = RecommendedLines, DisabledMods = [TvSparkles] };
+            PublishRenderer(made, "1.0.84", lite: lite);
+            File.WriteAllText(PerformanceModeFile.PathFor(made.Paths), "mode=lite\r\n");
+            await StartGameAsync(made, pc: pc);
+            return made;
+        }
+        f = await LightAsync("light", Card("NVIDIA GeForce RTX 3050", "ven_10de", 8192));
+        LightFolder(f, trueVulkan: true, "light mode gets true Vulkan by itself like everybody else", TvSparkles);
+        Equal(RendererChoice.DefaultLine, File.ReadAllText(File_(f)), "light mode: with the mark that nobody chose it by hand");
+        f = await LightAsync("light-small", Card("NVIDIA GeForce RTX 3050 Laptop GPU", "ven_10de", 4096));
+        LightFolder(f, trueVulkan: false, "light mode, a card with 4 GB: not by itself", TvSparkles);
+        Equal(false, File.Exists(File_(f)), "light mode, a card with 4 GB: nothing is written");
+        ToldGame(f, offered: true, "standard", null, "light mode, a card with 4 GB: the button is there");
+        Choose(f, "true_vulkan");
+        await StartGameAsync(f, pc: Card("NVIDIA GeForce RTX 3050 Laptop GPU", "ven_10de", 4096));
+        LightFolder(f, trueVulkan: true, "light mode, a card with 4 GB: chosen by hand it comes", TvSparkles);
+    }
+
+    // SameFolder for a PC in light mode: these mods lie there as <jar>.disabled.
+    private static void LightFolder(RendererFixture f, bool trueVulkan, string context, params string[] off)
+    {
+        var kept = off.ToDictionary(path => path, path => f.Managed[path]);
+        foreach (string path in off)
+        {
+            f.Managed[path + ".disabled"] = f.Managed[path];
+            if (!f.Remove.Contains(path)) f.Managed.Remove(path); // a jar true Vulkan takes out as well stays in its list
+        }
+        // Beside the normal version a switched-off jar is gone from mods/, whatever true Vulkan's list says.
+        var removed = off.Where(f.Remove.Contains).ToArray();
+        if (!trueVulkan) foreach (string path in removed) f.Managed.Remove(path);
+        try { SameFolder(f, trueVulkan, context); }
+        finally
+        {
+            foreach ((string path, byte[] bytes) in kept)
+            {
+                f.Managed.Remove(path + ".disabled");
+                f.Managed[path] = bytes;
+            }
+        }
     }
 
 
@@ -807,42 +843,107 @@ internal static partial class Program
         Equal(0, Stored(f).Length, "and the store is empty");
     }
 
+    // 1.2.27 (Kewz, 2026-12-25: "my friend has a 3050 and true vulkan isnt avaiable he is on latets drivers too"): light mode and
+    // true Vulkan together, in every order.
     private static async Task TestRendererLightModeAsync(string root, ConvergenceTestSigner signer)
     {
         RendererFixture f = NewRendererFixture(root, signer);
-        var lite = new LitePerformanceProfile { RevisionId = "lite-tv-v1", Detection = RecommendedLines, DisabledMods = [TvSparkles] };
-        PublishRenderer(f, "1.0.81", lite: lite);
+        LitePerformanceProfile Lite(params string[] mods) => new() { RevisionId = "lite-tv-v1", Detection = RecommendedLines, DisabledMods = [.. mods] };
+        PublishRenderer(f, "1.0.81", lite: Lite(TvSparkles));
         void Mode(string mode)
         {
             Directory.CreateDirectory(f.Paths.InstallationDirectory);
             File.WriteAllText(PerformanceModeFile.PathFor(f.Paths), "mode=" + mode + "\r\n");
         }
-        void LiteFolder(string context)
-        {
-            byte[] sparkles = f.Managed[TvSparkles];
-            f.Managed.Remove(TvSparkles);
-            f.Managed[TvSparkles + ".disabled"] = sparkles;
-            try { SameFolder(f, trueVulkan: false, context); }
-            finally
-            {
-                f.Managed.Remove(TvSparkles + ".disabled");
-                f.Managed[TvSparkles] = sparkles;
-            }
-        }
+        void NothingToDo(List<string> logs, string context) =>
+            Equal(false, logs.Any(line => line.StartsWith("Repair needed", StringComparison.Ordinal) || line.Contains("laid for release", StringComparison.Ordinal)
+                || line.StartsWith("Performance mode LITE applied", StringComparison.Ordinal)), context + ": " + string.Join(" | ", logs));
+
+        // Both at the very first start, then every start leaves both alone, also without internet and without the payload.
         Choose(f, "true_vulkan");
         Mode("lite");
         await StartGameAsync(f);
-        LiteFolder("light mode wins over true Vulkan");
-        ToldGame(f, offered: false, "standard", null, "in light mode nothing is offered");
+        LightFolder(f, trueVulkan: true, "light mode and true Vulkan together", TvSparkles);
+        ToldGame(f, offered: true, "true_vulkan", "laid", "light mode: offered and laid");
+        ForgetPayloads(f);
+        NothingToDo(await StartGameAsync(f), "the next start has nothing to do");
+        LightFolder(f, trueVulkan: true, "the next start leaves both alone", TvSparkles);
+        await StartGameAsync(f, offline: true);
+        LightFolder(f, trueVulkan: true, "without internet too", TvSparkles);
+
+        // Light mode off and on while true Vulkan is laid.
         Mode("full");
         await StartGameAsync(f);
-        SameFolder(f, trueVulkan: true, "with light mode off the choice counts again");
+        SameFolder(f, trueVulkan: true, "light mode off: its mods are back, true Vulkan stays");
         ToldGame(f, offered: true, "true_vulkan", "laid", "light mode off");
         Mode("lite");
         await StartGameAsync(f);
-        LiteFolder("light mode switched on while true Vulkan was laid");
-        ToldGame(f, offered: false, "standard", "returned", "light mode on");
-        Equal(true, RendererChoice.WantsTrueVulkan(f.Paths, _ => { }), "the choice itself is the player's and stays");
+        LightFolder(f, trueVulkan: true, "light mode on again while true Vulkan is laid", TvSparkles);
+        NothingToDo(await StartGameAsync(f), "and stays");
+
+        // The normal version by choice, and true Vulkan again; light mode stays through both.
+        Choose(f, "standard");
+        await StartGameAsync(f);
+        LightFolder(f, trueVulkan: false, "the normal version by choice, still in light mode", TvSparkles);
+        ToldGame(f, offered: true, "standard", "returned", "the normal version by choice");
+        Choose(f, "true_vulkan");
+        await StartGameAsync(f, titleScreen: false);
+        LightFolder(f, trueVulkan: true, "and back", TvSparkles);
+        Equal(0, f.Host.Requests.Count, "nothing of all this was downloaded");
+
+        // It does not start: the way back brings the normal version of light mode.
+        await StartGameAsync(f, titleScreen: false);
+        LightFolder(f, trueVulkan: true, "one more try", TvSparkles);
+        await StartGameAsync(f, titleScreen: false);
+        LightFolder(f, trueVulkan: false, "after two starts without a title screen the normal version is back, light mode stays", TvSparkles);
+        ToldGame(f, offered: true, "standard", "went_back", "the way back in light mode");
+
+        // A release that changes a jar of each side while both are on.
+        Choose(f, "true_vulkan");
+        await StartGameAsync(f);
+        f.Managed[TvSparkles] = ConvergenceFabricJar("sparkles", "1.1");
+        f.Add[TvVulkanMod] = ConvergenceFabricJar("vulkanmod", "0.3.6");
+        PublishRenderer(f, "1.0.82", lite: Lite(TvSparkles), delta: true);
+        await StartGameAsync(f);
+        LightFolder(f, trueVulkan: true, "an update while both are on", TvSparkles);
+
+        // A release that names one jar in both lists: whoever comes first, both ways.
+        PublishRenderer(f, "1.0.83", lite: Lite(TvSparkles, TvVoxyGl), delta: true);
+        await StartGameAsync(f);
+        LightFolder(f, trueVulkan: true, "the jar true Vulkan has taken out needs no switching off", TvSparkles);
+        Choose(f, "standard");
+        await StartGameAsync(f);
+        LightFolder(f, trueVulkan: false, "back in the normal version light mode has it off", TvSparkles, TvVoxyGl);
+        Choose(f, "true_vulkan");
+        await StartGameAsync(f);
+        LightFolder(f, trueVulkan: true, "true Vulkan comes although light mode had the jar switched off", TvSparkles, TvVoxyGl);
+        Choose(f, "standard");
+        Mode("full");
+        await StartGameAsync(f);
+        SameFolder(f, trueVulkan: false, "and at the end the full normal version is whole");
+
+        await TestRendererWithTheQuestionAsync(Path.Combine(root, "question"), signer);
+    }
+
+    // The question of 1.2.26 and true Vulkan as the default at the same first start of a weak PC with enough card memory.
+    private static async Task TestRendererWithTheQuestionAsync(string root, ConvergenceTestSigner signer)
+    {
+        PerformanceEnvironment weak = new() { ReadCpuName = () => JimCpu, ReadGpus = () => Card("NVIDIA GeForce RTX 3050", "ven_10de", 8192).ReadGpus() };
+        foreach ((string name, PerformanceAnswer answer) in new[] { ("low", PerformanceAnswer.Lite), ("full", PerformanceAnswer.Full), ("no-answer", PerformanceAnswer.None) })
+        {
+            RendererFixture f = NewRendererFixture(Path.Combine(root, name), signer);
+            PublishRenderer(f, "1.0.86", lite: new LitePerformanceProfile { RevisionId = "lite-tv-v1", Detection = RecommendedLines, DisabledMods = [TvSparkles] });
+            int asked = 0;
+            PerformanceQuestion.Window = _ => { asked++; return Task.FromResult(answer); };
+            try { await StartGameAsync(f, pc: weak); }
+            finally { PerformanceQuestion.Window = null; }
+            Equal(1, asked, name + ": the weak PC is asked");
+            if (answer == PerformanceAnswer.Full) SameFolder(f, trueVulkan: true, name + ": the full pack on true Vulkan at the same start");
+            else LightFolder(f, trueVulkan: true, name + ": low performance mode on true Vulkan at the same start", TvSparkles);
+            await StartGameAsync(f, pc: weak);
+            if (answer == PerformanceAnswer.Full) SameFolder(f, trueVulkan: true, name + ": and it stays");
+            else LightFolder(f, trueVulkan: true, name + ": and it stays", TvSparkles);
+        }
     }
 
     private static async Task TestRendererPowerCutsAsync(string root, ConvergenceTestSigner signer)

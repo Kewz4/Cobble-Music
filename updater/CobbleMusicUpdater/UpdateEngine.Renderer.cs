@@ -11,17 +11,20 @@ namespace CobbleMusicUpdater;
 //
 // Order of one start:
 //   1. LeaveTrueVulkanBeforeCheckAsync  before the release check, from the store alone, so the way back needs no internet
-//   2. PrepareRendererPlan              what this release offers and what the player chose; light mode wins
+//   2. PrepareRendererPlan              what this release offers and what the player chose, in the full pack and in light mode
+//                                       alike (1.2.27; until 1.2.26 light mode won and there was no true Vulkan in it)
 //   3. true Vulkan leaves first when it is not wanted any more or the lists changed, so the normal update below always
 //      works on the plain standard set, and a power cut finds either one whole set or the other
 //   4. normal convergence               while true Vulkan stays, its jars are left alone and the moved ones are not missing
 //   5. ApplyRendererPlanAsync           lays (or repairs) true Vulkan in one transaction; any error ends with standard
+// Light mode is laid between 4 and 5 and taken back there too, each in a transaction of its own: its mods and those of true
+// Vulkan are different jars. Should a release ever name one jar in both lists, the copy light mode has switched off counts.
 internal sealed partial class UpdateEngine
 {
     private sealed class RendererPlan
     {
         public required RendererLedger Ledger { get; init; }
-        // The release's set, and whether this start offers it (it has one and light mode is off).
+        // The release's set, and whether this start offers it.
         public RendererSet? Set { get; init; }
         public bool Offered { get; init; }
         public bool Wanted { get; init; }
@@ -96,9 +99,9 @@ internal sealed partial class UpdateEngine
     {
         RendererLedger ledger = RendererLedgerStore.Load(_paths, _log);
         RendererSet? set = target.RendererSets?.TrueVulkan;
-        bool lite = _performancePlan?.Mode == PerformanceMode.Lite;
+        // 1.2.27 (Kewz, 2026-12-25: "my friend has a 3050 and true vulkan isnt avaiable"): light mode has no say in this any more.
         bool chosen = RendererChoice.WantsTrueVulkan(_paths, _log)
-            || !checkOnly && set is not null && !lite && StartsOnTrueVulkan() && RendererChoice.MakeDefault(_paths, _log);
+            || !checkOnly && set is not null && StartsOnTrueVulkan() && RendererChoice.MakeDefault(_paths, _log);
         bool didNotStart = false;
         if (ledger.IsTrueVulkan)
         {
@@ -107,13 +110,12 @@ internal sealed partial class UpdateEngine
         }
         if (target.RendererSetProblem is { } problem) _log($"True Vulkan: the lists of release {target.Version} cannot be used ({problem}).");
         if (chosen && set is null) _log("True Vulkan is chosen, but this release has only its normal version.");
-        else if (chosen && lite) _log("True Vulkan is chosen, but light mode is on, so the normal version is used.");
-        bool wanted = set is not null && !lite && chosen && !didNotStart;
+        bool wanted = set is not null && chosen && !didNotStart;
         return new RendererPlan
         {
             Ledger = ledger,
             Set = set,
-            Offered = set is not null && !lite,
+            Offered = set is not null,
             Wanted = wanted,
             Stays = wanted && ledger.IsTrueVulkan && ledger.Describes(set!),
             DidNotStart = didNotStart
@@ -364,6 +366,8 @@ internal sealed partial class UpdateEngine
             if (await InStoreAsync(file, token)) continue;
             string local = SafeLocal(file.Path);
             if (await MatchesExactAsync(local, file.Size, file.Sha256, token)) await PutInStoreAsync(file, local, token);
+            else if (!File.Exists(local) && await MatchesExactAsync(local + ".disabled", file.Size, file.Sha256, token))
+                await PutInStoreAsync(file, local + ".disabled", token); // switched off by light mode: out of the way already
             else if (!plan.Stays) throw new InvalidDataException($"{file.Path} is not in mods as this release has it");
         }
         await FetchRendererFilesAsync(set, catalog, token);

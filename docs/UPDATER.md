@@ -186,6 +186,14 @@ shader profiles; the updater refuses such targets. The invariants:
   rejects the release ("requires updater 1.2.22") when the floor is 1.2.22, so the stable channel must serve 1.2.22
   before such a release is published (the publisher refuses otherwise).
 
+Updater 1.2.27 lays **true Vulkan in low performance mode too** (Kewz, 2026-12-25: "my friend has a 3050 and true vulkan isnt
+avaiable he is on latets drivers too"). Until 1.2.26 light mode won: every RTX 3050 is below its line, so nobody with one was ever
+offered true Vulkan. Now both go together, in the full pack and in light mode alike: the offer in `capabilities.json`, the default
+for whoever never chose (5,500 MB of card memory, as before), the choice, the way back. The mods of the two lists are different
+jars; light mode is laid first and true Vulkan after it, each in its own transaction. Should a release name one jar in both lists,
+the copy light mode has switched off counts. `CobbleMusicUpdater.Tests.exe --check-light-true-vulkan <manifest.json> <mods folder>
+<folder with the set's jars>` runs the light-mode guard over the real jars of both.
+
 Updater 1.2.26 **asks before low performance mode** (Kewz, 2026-12-25: "add a button, that says in the intaller, we have
 detected that modpack will run better on low perfomance mode for you, would you like to enable it or try with full first?"):
 when `performance-mode.txt` says `mode=auto` and the check says lite, a window in front of the card asks once, before anything

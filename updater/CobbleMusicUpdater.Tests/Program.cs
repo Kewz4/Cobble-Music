@@ -63,6 +63,10 @@ internal static partial class Program
                 await TestPerformanceQuestionAsync(Path.Combine(tempRoot, "performance-question"));
                 return 0;
             }
+            if (args.Length == 4 && args[0] == "--check-light-true-vulkan")
+            {
+                return CheckLightWithTrueVulkan(args[1], args[2], args[3]); // 1.2.27 (PerformanceProfileCheck.cs)
+            }
             if (args.Length == 1 && args[0] == "--renderer-sets")
             {
                 await TestRendererSetsAsync(Path.Combine(tempRoot, "renderer-sets"));
