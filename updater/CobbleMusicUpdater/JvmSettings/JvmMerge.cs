@@ -10,7 +10,8 @@ internal sealed record JvmMergeResult(
     string OldJvmArgs,
     string NewJvmArgs,
     IReadOnlyList<string> Reasons,
-    IReadOnlyList<string> Warnings)
+    IReadOnlyList<string> Warnings,
+    bool LowersHeap = false)
 {
     public bool IsMissing => MemoryMissing || AddedTokens.Count > 0;
 
@@ -44,7 +45,8 @@ internal static class JvmMerge
 {
     private const long MiBPerGiB = 1024;
 
-    public static JvmMergeResult Compute(PrismEffectiveSettings effective, JvmDesiredState desired, ulong totalPhysicalBytes)
+    /// <param name="mayLower">A heap too large for this PC may still be lowered: it was not yet (policy 4 does it once per instance).</param>
+    public static JvmMergeResult Compute(PrismEffectiveSettings effective, JvmDesiredState desired, ulong totalPhysicalBytes, bool mayLower = false)
     {
         var reasons = new List<string>();
         var warnings = new List<string>();
@@ -52,14 +54,25 @@ internal static class JvmMerge
 
         // Memory. Prism appends its own -Xms/-Xmx after JvmArgs and HotSpot uses the last -Xmx, so an -Xmx inside JvmArgs
         // never takes effect (section 1). The restart trigger therefore compares the heap Prism really passes with the floor.
-        // The player's -Xmx is honoured as intent: whenever memory is written, MaxMemAlloc is raised to it, never lowered.
+        // The player's -Xmx is honoured as intent: whenever memory is written, MaxMemAlloc is raised to it, never lowered. The one
+        // exception since policy 4: a heap that does not fit into the PC is lowered to the tier's value, once.
         long playerXmx = tokens.Select(JvmPolicy.XmxMiB).Where(value => value.HasValue).Select(value => value!.Value)
             .DefaultIfEmpty(0).Max();
         bool belowMinimum = desired.Tier.IsBelowMinimum;
         int heap = effective.HeapMiB;
-        bool memoryMissing = !belowMinimum && heap < desired.XmxFloorMiB;
-        int targetMax = belowMinimum ? heap : (int)Math.Min(int.MaxValue, Math.Max(desired.XmxFloorMiB, playerXmx));
-        if (memoryMissing)
+        bool lowers = mayLower && !belowMinimum && desired.Tier.IsTooMuch(heap);
+        bool memoryMissing = lowers || !belowMinimum && heap < desired.XmxFloorMiB;
+        int targetMax = belowMinimum ? heap : lowers ? desired.XmxFloorMiB : (int)Math.Min(int.MaxValue, Math.Max(desired.XmxFloorMiB, playerXmx));
+        if (!lowers && desired.Tier.LowerAboveMiB > 0 && heap < desired.XmxFloorMiB)
+        {
+            // What is written here must not be lowered at the next start.
+            targetMax = Math.Min(targetMax, desired.Tier.LowerAboveMiB);
+        }
+        if (lowers)
+        {
+            reasons.Add($"heap {heap} MiB is too much for the {desired.Tier.Name} ({totalPhysicalBytes / (1024 * 1024)} MiB in the PC): lowered once to {desired.XmxFloorMiB} MiB");
+        }
+        else if (memoryMissing)
         {
             reasons.Add($"heap {heap} MiB is below the {desired.Tier.Name} floor of {desired.XmxFloorMiB} MiB");
         }
@@ -139,8 +152,8 @@ internal static class JvmMerge
         }
 
         bool isMissing = memoryMissing || added.Count > 0;
-        bool writeMemory = isMissing && !belowMinimum && heap < targetMax;
-        int targetMin = Math.Min(Math.Max(desired.XmsMiB, effective.XmsMiB), targetMax);
-        return new JvmMergeResult(memoryMissing, writeMemory, targetMax, targetMin, added, oldText, newText, reasons, warnings);
+        bool writeMemory = isMissing && !belowMinimum && (lowers || heap < targetMax);
+        int targetMin = Math.Min(lowers ? desired.XmsMiB : Math.Max(desired.XmsMiB, effective.XmsMiB), targetMax);
+        return new JvmMergeResult(memoryMissing, writeMemory, targetMax, targetMin, added, oldText, newText, reasons, warnings, lowers);
     }
 }

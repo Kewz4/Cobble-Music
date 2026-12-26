@@ -8,6 +8,7 @@ internal static class JvmSettingsText
 {
     // Pre-launch card: the three texts of section 10.
     public const string Restarting = "Applying recommended memory settings";
+    public const string Lowering = "Java's memory is set to 8 GB to fit this PC";
     public const string Deferred = "Memory settings will be updated on a later launch";
     public const string CouldNotApply = "Recommended memory settings could not be applied automatically";
     public const string BelowMinimum = "This PC has less memory than Kewz's Cobblemon needs";
@@ -24,6 +25,7 @@ internal static class JvmSettingsText
     private static readonly IReadOnlyDictionary<string, string> Details = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         [Restarting] = "Prism will restart and launch Kewz's Cobblemon",
+        [Lowering] = "With more, Windows has to use the disk. Prism will restart and launch the game",
         [Deferred] = "Starting Minecraft with your current settings",
         [CouldNotApply] = "Starting Minecraft with your current settings",
         [BelowMinimum] = "The pack needs a PC with 16 GB of memory; starting Minecraft as it is",

@@ -36,6 +36,7 @@ internal static class JvmSettingsTests
         TestCoordinatorGuards(Path.Combine(root, "guards"));
         TestHelperValidationAndCancel(Path.Combine(root, "helper-validate"));
         TestHelperCloseEditRelaunch(Path.Combine(root, "helper-relaunch"));
+        TestSixteenGigabytes(Path.Combine(root, "sixteen"));
         TestHelperFallbackAndReopen(Path.Combine(root, "helper-fallback"));
         TestHelperForcedCloseGuards(Path.Combine(root, "helper-force"));
         TestLogsFolderAndStatusTexts(Path.Combine(root, "logs"));
@@ -382,8 +383,8 @@ internal static class JvmSettingsTests
     {
         (ulong MiBs, int Max, int Min)[] table =
         [
-            (8192, 0, 0), (11263, 0, 0), (11264, 8192, 4096), (12288, 8192, 4096), (15359, 8192, 4096), (15360, 10240, 4096),
-            (16384, 10240, 4096), (24575, 10240, 4096), (24576, 12288, 4096), (32768, 12288, 4096), (131072, 12288, 4096)
+            (8192, 0, 0), (11263, 0, 0), (11264, 8192, 4096), (12288, 8192, 4096), (15359, 8192, 4096), (15360, 8192, 4096),
+            (16384, 8192, 4096), (24575, 8192, 4096), (24576, 12288, 4096), (32768, 12288, 4096), (131072, 12288, 4096)
         ];
         foreach ((ulong mibs, int max, int min) in table)
         {
@@ -396,8 +397,11 @@ internal static class JvmSettingsTests
         Equal(true, JvmPolicy.TierFor(12 * GiB).LowMemory, "the 12 GB class is low on memory (the player is told)");
         Equal(false, JvmPolicy.TierFor(16 * GiB).LowMemory, "a 16 GB PC is not low on memory");
         Equal(false, JvmPolicy.TierFor(8 * GiB).LowMemory, "below the minimum is its own message, not the low-memory one");
-        Equal(10240, JvmPolicy.TierFor(15872UL * MiB).MaxMemAllocMiB, "a 16 GB PC reporting 15.5 GiB gets 10240");
-        Equal(3, JvmPolicy.PolicyVersion, "policyVersion 3");
+        Equal(8192, JvmPolicy.TierFor(15872UL * MiB).MaxMemAllocMiB, "a 16 GB PC reporting 15.5 GiB gets 8192 (policy 4)");
+        Equal(false, JvmPolicy.TierFor(15872UL * MiB).IsTooMuch(9216), "9 GiB stay on a 16 GB PC");
+        Equal(true, JvmPolicy.TierFor(15872UL * MiB).IsTooMuch(9217), "more than 9 GiB is too much there");
+        Equal(false, JvmPolicy.TierFor(12 * GiB).IsTooMuch(12000) || JvmPolicy.TierFor(32 * GiB).IsTooMuch(24000), "only the 16 GB class lowers anything");
+        Equal(4, JvmPolicy.PolicyVersion, "policyVersion 4");
     }
 
     // ---- 7. INST_JAVA_ARGS cross-check ---------------------------------------------------------------------------------------
@@ -415,6 +419,15 @@ internal static class JvmSettingsTests
         Equal(false, validation.MatchesLaunchArguments(real.Replace("filecount=3", "filecount=4", StringComparison.Ordinal), out _),
             "different JvmArgs are a mismatch");
         Equal(false, validation.MatchesLaunchArguments("-Xms512m -Xmx10000m", out _), "no HeapDumpPath is a mismatch");
+        string newer = InstJavaArgs(validation, prismMajor: 11);
+        Equal(true, newer.StartsWith("-Duser.language=en ", StringComparison.Ordinal), "Prism 11 writes its own argument first");
+        Equal(true, validation.MatchesLaunchArguments(newer, out _), "Prism 11 and later: the player's arguments behind Prism's own one match");
+        Equal(true, validation.MatchesLaunchArguments(InstJavaArgs(validation, "-javaagent:C:/x y/agent.jar", 12), out _), "Prism 12: arguments Prism adds itself are allowed");
+        Equal(false, validation.MatchesLaunchArguments(newer.Replace("filecount=3", "filecount=4", StringComparison.Ordinal), out _), "Prism 11: different JvmArgs are a mismatch");
+        Equal(false, validation.MatchesLaunchArguments(newer.Replace("-Xmx10000m", "-Xmx4096m", StringComparison.Ordinal), out _), "Prism 11: a different -Xmx is a mismatch");
+        PrismEffectiveSettings own = Effective(8192, "-Duser.language=en -XX:+UseG1GC");
+        Equal(true, own.MatchesLaunchArguments(InstJavaArgs(own), out _), "Prism 10: a player who sets the language too");
+        Equal(true, own.MatchesLaunchArguments(InstJavaArgs(own, prismMajor: 12), out _), "Prism 12: a player who sets the language too");
         PrismEffectiveSettings swapped = Effective(4096, "", min: 8192);
         Equal(true, swapped.MatchesLaunchArguments(InstJavaArgs(swapped), out _), "Prism's Min/Max swap is modelled");
         Equal(true, InstJavaArgs(swapped).Contains("-Xms4096m -Xmx8192m", StringComparison.Ordinal), "swap puts the larger value in -Xmx");
@@ -651,6 +664,23 @@ internal static class JvmSettingsTests
         foreignDir.RefreshJavaArgs();
         Equal(JvmPreLaunchOutcome.Deferred, new JvmSettingsCoordinator(foreignDir.System, foreignDir.Log.Add, null).Evaluate(foreignDir.Paths), "InstanceDir does not hold INST_DIR: deferred");
 
+        // 1.2.28: Prism 12, with its list of more instance folders.
+        Rig more = Rig.Create(Path.Combine(root, "prism-12-more-folders"), "instance-1.21.1.cfg", "kewz");
+        more.System.MajorVersion = 12;
+        string home = Path.GetDirectoryName(more.InstanceDir)!.Replace('\\', '/');
+        File.WriteAllBytes(more.GlobalCfg, GlobalWith(("InstanceDir", "elsewhere"), ("AdditionalInstanceDirs", "\"[\\\"D:/none\\\", \\\"" + home + "\\\"]\"")).Serialize());
+        more.RefreshJavaArgs();
+        Equal(JvmPreLaunchOutcome.RestartStarted, new JvmSettingsCoordinator(more.System, more.Log.Add, null).Evaluate(more.Paths), "Prism 12: the instance lies in one of the additional folders");
+        Rig broken = Rig.Create(Path.Combine(root, "prism-12-broken-list"), "instance-1.21.1.cfg", "kewz");
+        broken.System.MajorVersion = 12;
+        File.WriteAllBytes(broken.GlobalCfg, GlobalWith(("InstanceDir", "elsewhere"), ("AdditionalInstanceDirs", "nonsense")).Serialize());
+        broken.RefreshJavaArgs();
+        Equal(JvmPreLaunchOutcome.Deferred, new JvmSettingsCoordinator(broken.System, broken.Log.Add, null).Evaluate(broken.Paths), "Prism 12: a list that cannot be read only defers");
+        Rig twelve = Rig.Create(Path.Combine(root, "prism-12"), "instance-1.21.1.cfg", "kewz");
+        twelve.System.MajorVersion = 12;
+        twelve.RefreshJavaArgs();
+        Equal(JvmPreLaunchOutcome.RestartStarted, new JvmSettingsCoordinator(twelve.System, twelve.Log.Add, null).Evaluate(twelve.Paths), "Prism 12: the missing settings are applied");
+
         // Preconditions: no action at all.
         Rig optOut = Rig.Create(Path.Combine(root, "opt-out"), "instance-1.21.1.cfg", "kewz");
         File.WriteAllText(Path.Combine(optOut.Paths.InstallationDirectory, JvmSettingsCoordinator.OptOutFileName), string.Empty);
@@ -668,6 +698,10 @@ internal static class JvmSettingsTests
         Rig oldPrism = Rig.Create(Path.Combine(root, "prism-9"), "instance-1.21.1.cfg", "kewz");
         oldPrism.System.MajorVersion = 9;
         Equal(JvmPreLaunchOutcome.NoAction, new JvmSettingsCoordinator(oldPrism.System, oldPrism.Log.Add, null).Evaluate(oldPrism.Paths), "Prism 9: no action");
+
+        Rig nextPrism = Rig.Create(Path.Combine(root, "prism-13"), "instance-1.21.1.cfg", "kewz");
+        nextPrism.System.MajorVersion = 13;
+        Equal(JvmPreLaunchOutcome.NoAction, new JvmSettingsCoordinator(nextPrism.System, nextPrism.Log.Add, null).Evaluate(nextPrism.Paths), "Prism 13 (not looked at yet): no action");
 
         Rig wrongId = Rig.Create(Path.Combine(root, "wrong-id"), "instance-1.21.1.cfg", "kewz");
         wrongId.System.Env["INST_ID"] = "other";
@@ -760,6 +794,111 @@ internal static class JvmSettingsTests
         JvmSettingsPlan slowPlan = JvmSettingsPlan.Deserialize(File.ReadAllBytes(JvmSettingsPlan.PathFor(slow.LocalData)));
         Equal(JvmHelperOutcome.Aborted, new JvmSettingsHelper(slow.System, slow.Log.Add, null).RunActivePhase(slowPlan), "updater alive after 60 s: abort");
         Equal(0, slow.System.PostCloseCalls, "Prism untouched when the updater is still running");
+    }
+
+    /// <summary>1.2.28, policy 4: a PC with 16 GB gets 8 GB of Java; more is lowered there once, whoever wrote it, and never again.</summary>
+    private static void TestSixteenGigabytes(string root)
+    {
+        const ulong Sixteen = 15770UL * MiB; // what such a PC reports
+        void Set(Rig rig, int max, string? jvmArgs = null)
+        {
+            File.WriteAllBytes(rig.InstanceCfg, PrismIniDocument.Parse(File.ReadAllBytes(rig.InstanceCfg)).WithGeneralValues(
+            [
+                new("OverrideMemory", PrismIni.EncodeBool(true)), new("MinMemAlloc", PrismIni.EncodeInt(4096)), new("MaxMemAlloc", PrismIni.EncodeInt(max)),
+                new("OverrideJavaArgs", PrismIni.EncodeBool(true)), new("JvmArgs", PrismIni.EncodeString(jvmArgs ?? AllFlags))
+            ], out _).Serialize());
+            rig.RefreshJavaArgs();
+        }
+        static string Memory(Rig rig)
+        {
+            PrismIniDocument now = PrismIniDocument.Parse(File.ReadAllBytes(rig.InstanceCfg));
+            return now.GetGeneralString("MinMemAlloc") + "/" + now.GetGeneralString("MaxMemAlloc");
+        }
+        JvmPreLaunchOutcome Start(Rig rig, RecordingProgress? card = null) => new JvmSettingsCoordinator(rig.System, rig.Log.Add, card).Evaluate(rig.Paths);
+        // The start that finds it, the helper that writes it while Prism is closed, and the start after that.
+        void Restarts(Rig rig, string context, RecordingProgress? card = null)
+        {
+            Equal(JvmPreLaunchOutcome.RestartStarted, Start(rig, card), context + ": the memory is changed");
+            JvmSettingsPlan plan = JvmSettingsPlan.Deserialize(File.ReadAllBytes(JvmSettingsPlan.PathFor(rig.LocalData)));
+            var helper = new JvmSettingsHelper(rig.System, rig.Log.Add, null);
+            Equal(null, helper.Validate(plan, JvmSettingsPlan.PathFor(rig.LocalData)), context + ": the helper takes the plan");
+            rig.EndPreLaunch();
+            rig.System.CloseRoundsUntilExit = 1;
+            Equal(JvmHelperOutcome.Relaunched, helper.RunActivePhase(plan), context + ": written, Prism opened again");
+            rig.StartNewPrism();
+            Equal(JvmPreLaunchOutcome.NothingMissing, Start(rig), context + ": the next start finds nothing to do");
+        }
+
+        foreach (int prism in new[] { 10, 11, 12 })
+        {
+            foreach (int had in new[] { 12000, 10240, 16384 })
+            {
+                string context = $"Prism {prism}, 16 GB, {had} MiB";
+                Rig rig = Rig.Create(Path.Combine(root, $"{prism}-{had}"), "instance-1.21.1.cfg", "kewz");
+                rig.System.MajorVersion = prism;
+                rig.System.TotalPhys = Sixteen;
+                Set(rig, had);
+                var card = new RecordingProgress();
+                Restarts(rig, context, card);
+                Equal(true, card.Messages.Contains(JvmSettingsText.Lowering) && !card.Messages.Contains(JvmSettingsText.Restarting), context + ": the card says why");
+                Equal("4096/8192", Memory(rig), context + ": lowered to 8 GB");
+                Equal(had, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion).HeapLoweredFromMiB, context + ": remembered");
+
+                // Raised again by hand: the own value stays, through every later start and a later policy.
+                rig.System.Now = rig.System.Now.AddDays(1);
+                Set(rig, had);
+                Equal(JvmPreLaunchOutcome.NothingMissing, Start(rig), context + ": raised again after that, the own value stays");
+                Equal("4096/" + had, Memory(rig), context + ": and nothing is written");
+                Equal(had, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion + 1).HeapLoweredFromMiB, context + ": a later policy still knows it");
+            }
+        }
+
+        // 8 and 9 GB stay; too little is raised to 8; a larger wish in the arguments is not written so high that the next start would lower it.
+        foreach ((int had, string? arguments, string expected) in new (int, string?, string)[]
+        {
+            (8192, null, "4096/8192"), (9216, null, "4096/9216"), (6144, null, "4096/8192"), (4096, AllFlags + " -Xmx12G", "4096/9216")
+        })
+        {
+            Rig rig = Rig.Create(Path.Combine(root, $"keeps-{had}"), "instance-1.21.1.cfg", "kewz");
+            rig.System.TotalPhys = Sixteen;
+            Set(rig, had, arguments);
+            if (had >= 8192)
+            {
+                Equal(JvmPreLaunchOutcome.NothingMissing, Start(rig), $"16 GB, {had} MiB: nothing to do");
+            }
+            else
+            {
+                Restarts(rig, $"16 GB, {had} MiB");
+                Equal(null, JvmSettingsMarkerStore.Load(rig.LocalData, JvmPolicy.PolicyVersion).HeapLoweredFromMiB, $"16 GB, {had} MiB: raised, not lowered");
+            }
+            Equal(expected, Memory(rig), $"16 GB, {had} MiB{(arguments is null ? "" : " and -Xmx12G in the arguments")}");
+        }
+
+        // Every other size is left as it was: 32 GB with much, 12 GB with too much (told, never lowered).
+        foreach ((ulong memory, int had) in new[] { (32 * GiB, 12288), (32 * GiB, 16384), (24 * GiB, 20000), (12 * GiB, 12000) })
+        {
+            Rig rig = Rig.Create(Path.Combine(root, $"other-{memory / GiB}-{had}"), "instance-1.21.1.cfg", "kewz");
+            rig.System.TotalPhys = memory;
+            Set(rig, had);
+            Equal(JvmPreLaunchOutcome.NothingMissing, Start(rig), $"{memory / GiB} GB, {had} MiB: nothing to do");
+            Equal("4096/" + had, Memory(rig), $"{memory / GiB} GB, {had} MiB: untouched");
+        }
+
+        // The helper asks the marker again: a plan that says "lower" is not enough.
+        Rig told = Rig.Create(Path.Combine(root, "told"), "instance-1.21.1.cfg", "kewz");
+        told.System.TotalPhys = Sixteen;
+        Set(told, 12000);
+        Equal(JvmPreLaunchOutcome.RestartStarted, Start(told), "a plan that lowers");
+        JvmSettingsPlan old = JvmSettingsPlan.Deserialize(File.ReadAllBytes(JvmSettingsPlan.PathFor(told.LocalData)));
+        Equal(true, old.LowersHeap, "the plan says so");
+        JvmSettingsMarker marker = JvmSettingsMarkerStore.Load(told.LocalData, JvmPolicy.PolicyVersion);
+        marker.HeapLoweredFromMiB = 10240;
+        JvmSettingsMarkerStore.Save(told.LocalData, marker, told.System.UtcNow);
+        told.EndPreLaunch();
+        told.System.CloseRoundsUntilExit = 1;
+        new JvmSettingsHelper(told.System, told.Log.Add, null).RunActivePhase(old);
+        Equal("4096/12000", Memory(told), "lowered once already: the helper leaves it");
+        Equal(true, JvmSettingsText.DetailFor(JvmSettingsText.Lowering).Length is > 20 and < 90, "the card has a second line");
     }
 
     private static void TestHelperCloseEditRelaunch(string root)
@@ -972,9 +1111,14 @@ internal static class JvmSettingsTests
     private static PrismEffectiveSettings Effective(int max, string jvmArgs, int min = 512) =>
         new(true, min, max, true, jvmArgs, PrismArgs.Split(jvmArgs), string.Empty);
 
-    private static string InstJavaArgs(PrismEffectiveSettings effective, string? extra = null)
+    // Prism 10 writes -Duser.language=en behind everything, Prism 11 and later in front of the player's arguments (MinecraftInstance.cpp, javaArguments).
+    private static string InstJavaArgs(PrismEffectiveSettings effective, string? extra = null, int prismMajor = 10)
     {
         var parts = new List<string>(effective.JvmTokens);
+        if (prismMajor >= 11)
+        {
+            parts.Insert(0, "-Duser.language=en");
+        }
         if (extra is not null)
         {
             parts.Add(extra);
@@ -982,7 +1126,10 @@ internal static class JvmSettingsTests
         parts.Add(HeapDump);
         parts.Add($"-Xms{Math.Min(effective.MinMemAllocMiB, effective.MaxMemAllocMiB)}m");
         parts.Add($"-Xmx{Math.Max(effective.MinMemAllocMiB, effective.MaxMemAllocMiB)}m");
-        parts.Add("-Duser.language=en");
+        if (prismMajor < 11)
+        {
+            parts.Add("-Duser.language=en");
+        }
         return string.Join(' ', parts);
     }
 
@@ -1096,7 +1243,7 @@ internal static class JvmSettingsTests
             {
                 PrismEffectiveSettings effective = PrismEffectiveSettings.Resolve(
                     PrismIniDocument.Parse(File.ReadAllBytes(InstanceCfg)), PrismIniDocument.Parse(File.ReadAllBytes(GlobalCfg)), System.TotalPhys);
-                System.Env["INST_JAVA_ARGS"] = InstJavaArgs(effective);
+                System.Env["INST_JAVA_ARGS"] = InstJavaArgs(effective, prismMajor: System.MajorVersion ?? 10);
             }
             catch (PrismIniUnsupportedException)
             {

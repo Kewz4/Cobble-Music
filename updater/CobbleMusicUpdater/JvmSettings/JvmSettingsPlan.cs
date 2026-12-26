@@ -50,6 +50,9 @@ internal sealed class JvmSettingsPlan
     public int XmsMiB { get; set; }
     public List<string> Flags { get; set; } = [];
 
+    /// <summary>The pre-launch step found a heap too large for this PC. Only a wish: the helper asks the policy and the marker again.</summary>
+    public bool LowersHeap { get; set; }
+
     public static string PathFor(string localDataDirectory) => Path.Combine(localDataDirectory, FileName);
 
     public static string ReadyPathFor(string localDataDirectory) => Path.Combine(localDataDirectory, ReadyFileName);

@@ -14,6 +14,7 @@ internal sealed class PerformanceEnvironment
     public Func<string> ReadCpuName { get; init; } = CpuRegistry.ReadName;
     public Func<IReadOnlyList<GpuAdapterInfo>> ReadGpus { get; init; } = GpuRegistry.Read;
     public Func<HardwareDb> Database { get; init; } = () => HardwareDb.Embedded;
+    public Func<ulong> ReadMemoryBytes { get; init; } = () => new WindowsJvmSettingsSystem().TotalPhysicalMemoryBytes(); // 1.2.28
 
     public static PerformanceEnvironment Default { get; } = new();
 }

@@ -71,10 +71,25 @@ internal sealed record PrismEffectiveSettings(
     /// (MinecraftInstance.cpp:653). The argument list is: the JvmArgs tokens, then extra arguments Prism adds itself (jar mods,
     /// profile JVM arguments, agents, native library paths; MinecraftInstance.cpp:511-553), then -XX:HeapDumpPath=MojangTricks...,
     /// then -Xms/-Xmx. So the JvmArgs tokens must be a prefix of the joined string (not the whole run before HeapDumpPath),
+    /// (since Prism 11 with -Duser.language=en in front of everything)
     /// and the two tokens after the last HeapDumpPath must be exactly the -Xms/-Xmx these settings produce. Any mismatch means
     /// the files changed since Prism's launch-time reload, and the caller takes no action.
     /// </summary>
     public bool MatchesLaunchArguments(string instJavaArgs, out string reason)
+    {
+        if (MatchesFromTheStart(instJavaArgs, out reason))
+        {
+            return true;
+        }
+        // 1.2.28: Prism 11 and later write their own -Duser.language=en in front of the player's arguments (10 wrote it behind them). Found in the
+        // one real start with Prism 12: with any argument of the player's the check had failed since Prism 11, so a new policy never reached them.
+        return instJavaArgs.StartsWith(PrismLanguageArgument + " ", StringComparison.Ordinal)
+            && MatchesFromTheStart(instJavaArgs[(PrismLanguageArgument.Length + 1)..], out reason);
+    }
+
+    private const string PrismLanguageArgument = "-Duser.language=en";
+
+    private bool MatchesFromTheStart(string instJavaArgs, out string reason)
     {
         string prefix = string.Join(' ', JvmTokens);
         if (prefix.Length > 0
@@ -166,6 +181,31 @@ internal static class PrismDataDir
         // An empty value is a valid setting: QDir("") is the working directory, which Prism set to the data directory.
         string instanceDir = global.GetGeneralString("InstanceDir") ?? "instances";
         return Normalize(Path.IsPathRooted(instanceDir) ? instanceDir : Path.Combine(dataDirectory, instanceDir));
+    }
+
+    /// <summary>
+    /// Every folder Prism looks for instances in: InstanceDir and, from Prism 12 on, the ones of AdditionalInstanceDirs, a JSON
+    /// list of texts in one setting. A list that cannot be read counts as empty, so an instance there is only deferred.
+    /// </summary>
+    public static IReadOnlyList<string> ResolveInstancesDirectories(string dataDirectory, PrismIniDocument global)
+    {
+        var directories = new List<string> { ResolveInstancesDirectory(dataDirectory, global) };
+        try
+        {
+            string? more = global.GetGeneralString("AdditionalInstanceDirs");
+            foreach (string? directory in string.IsNullOrWhiteSpace(more) ? [] : System.Text.Json.JsonSerializer.Deserialize<string?[]>(more) ?? [])
+            {
+                if (!string.IsNullOrWhiteSpace(directory))
+                {
+                    directories.Add(Normalize(Path.IsPathRooted(directory) ? directory : Path.Combine(dataDirectory, directory)));
+                }
+            }
+        }
+        catch (Exception exception) when (exception is System.Text.Json.JsonException or PrismIniUnsupportedException or ArgumentException or NotSupportedException)
+        {
+            // Only the main folder counts then.
+        }
+        return directories;
     }
 
     public static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));

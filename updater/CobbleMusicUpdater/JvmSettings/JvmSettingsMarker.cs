@@ -29,6 +29,12 @@ internal sealed class JvmSettingsMarker
     public DateTime? LastAttemptUtc { get; set; }
     public DateTime? UpdatedUtc { get; set; }
     public string? Detail { get; set; }
+
+    /// <summary>
+    /// The heap (MiB) this instance had when it was lowered because the PC is too small for it (policy 4). Set once and kept
+    /// through every later policy: whoever raises the memory again after that keeps the own value.
+    /// </summary>
+    public int? HeapLoweredFromMiB { get; set; }
 }
 
 /// <summary>The loop guard's verdict for one pre-launch evaluation.</summary>
@@ -82,7 +88,7 @@ internal static class JvmSettingsMarkerStore
         }
         if (marker is null || marker.PolicyVersion != policyVersion || marker.Attempts < 0)
         {
-            return new JvmSettingsMarker { PolicyVersion = policyVersion };
+            return new JvmSettingsMarker { PolicyVersion = policyVersion, HeapLoweredFromMiB = marker?.HeapLoweredFromMiB };
         }
         return marker;
     }
