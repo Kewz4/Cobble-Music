@@ -15,6 +15,7 @@ internal enum PerformanceAnswer
 // downloaded, and the answer is written into performance-mode.txt (mode=lite or mode=full), so nobody is asked twice.
 // Without a window (--no-ui), or without an answer (window closed, five minutes), everything is as before: low performance mode for this
 // start, nothing written, and the question comes again at the next start. A start never waits longer than that for a person.
+// 1.2.28: a fast PC with less than 20 GB of memory is asked too; without an answer it keeps the full pack.
 internal static class PerformanceQuestion
 {
     internal static readonly TimeSpan LongestWait = TimeSpan.FromMinutes(5);
@@ -27,7 +28,8 @@ internal static class PerformanceQuestion
         set => Volatile.Write(ref s_window, value);
     }
 
-    internal static async Task<PerformanceAnswer> AskAsync(Action<string> log, CancellationToken token, TimeSpan? longest = null)
+    // otherwise: what this start gets without an answer (for the log).
+    internal static async Task<PerformanceAnswer> AskAsync(Action<string> log, CancellationToken token, TimeSpan? longest = null, string otherwise = "low performance mode")
     {
         Func<CancellationToken, Task<PerformanceAnswer>>? window = Window;
         if (window is null) return PerformanceAnswer.None;
@@ -40,7 +42,7 @@ internal static class PerformanceQuestion
             token.ThrowIfCancellationRequested();
             if (first != asked)
             {
-                log("Performance check: no answer in time; low performance mode for this start, asked again next time.");
+                log($"Performance check: no answer in time; {otherwise} for this start, asked again next time.");
                 return PerformanceAnswer.None;
             }
             PerformanceAnswer answer = await asked;
@@ -48,14 +50,14 @@ internal static class PerformanceQuestion
             {
                 PerformanceAnswer.Lite => "Performance check: the player turned low performance mode on.",
                 PerformanceAnswer.Full => "Performance check: the player tries the full pack first.",
-                _ => "Performance check: the question was closed without an answer; low performance mode for this start, asked again next time."
+                _ => $"Performance check: the question was closed without an answer; {otherwise} for this start, asked again next time."
             });
             return answer;
         }
         catch (Exception exception) when (!token.IsCancellationRequested)
         {
             // The question is a courtesy; a window that cannot open never stops a start.
-            log($"Performance check: the question could not be shown ({exception.GetType().Name}: {exception.Message}); low performance mode for this start.");
+            log($"Performance check: the question could not be shown ({exception.GetType().Name}: {exception.Message}); {otherwise} for this start.");
             return PerformanceAnswer.None;
         }
         finally

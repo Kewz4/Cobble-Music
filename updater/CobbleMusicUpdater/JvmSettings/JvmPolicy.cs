@@ -2,9 +2,12 @@ namespace CobbleMusicUpdater;
 
 /// <summary>A heap tier chosen from physical RAM. <see cref="IsBelowMinimum"/> tiers never change memory settings.</summary>
 /// <see cref="LowMemory"/> marks the tier that gets a heap but under what the pack needs (the player is told plainly).
-internal sealed record JvmHeapTier(string Name, int MaxMemAllocMiB, int MinMemAllocMiB, bool LowMemory = false)
+/// <see cref="LowerAboveMiB"/> (0 = never): a heap above it does not fit into such a PC and is lowered to the tier's value, once.
+internal sealed record JvmHeapTier(string Name, int MaxMemAllocMiB, int MinMemAllocMiB, bool LowMemory = false, int LowerAboveMiB = 0)
 {
     public bool IsBelowMinimum => MaxMemAllocMiB == 0;
+
+    public bool IsTooMuch(int heapMiB) => LowerAboveMiB > 0 && heapMiB > LowerAboveMiB;
 }
 
 /// <summary>One JVM argument the policy adds when its key is absent from the player's effective JvmArgs.</summary>
@@ -18,15 +21,16 @@ internal sealed record JvmDesiredState(int PolicyVersion, JvmHeapTier Tier, IRea
 }
 
 /// <summary>
-/// Policy version 3, compiled into the exe (jvm-args FINDINGS section 7; version 2, Nov 27 2026: the tiers raised after the
+/// Policy version 4, compiled into the exe (jvm-args FINDINGS section 7; version 2, Nov 27 2026: the tiers raised after the
 /// heap games of Nov 22, which found that the whole pack needs about 10 GiB of heap; version 3, Dec 24 2026: words that make
 /// the game smoother after joining - G1 starts marking later, the quick translator starts earlier and the code memory is
-/// bigger). Nothing here is read from remote or local data:
+/// bigger; version 4, Dec 25 2026: 8 GiB instead of 10 for a PC with 16 GB, and a larger value there is lowered once). Nothing
+/// here is read from remote or local data:
 /// changing the policy means shipping a new signed updater, and bumping <see cref="PolicyVersion"/> resets the loop guard.
 /// </summary>
 internal static class JvmPolicy
 {
-    public const int PolicyVersion = 3;
+    public const int PolicyVersion = 4;
     private const ulong GiB = 1024UL * 1024 * 1024;
 
     /// <summary>The GC log output. Relative to the game's working directory (INST_MC_DIR), which must contain logs/.</summary>
@@ -102,8 +106,11 @@ internal static class JvmPolicy
     /// <summary>
     /// Heap tier by GlobalMemoryStatusEx.ullTotalPhys (the same source Prism uses). Boundaries are whole GiB and inclusive at
     /// the lower edge: 11 GiB - 1 byte is below minimum, 11 GiB exactly is the 12 GB class. Policy 2 (Nov 27 2026): the pack needs
-    /// about 10 GiB (Lyra's heap games), so a 16 GB PC (about 15.x GiB usable) gets 10240 and anything from 24 GiB gets 12288; a
-    /// 12 GB PC gets 8192 and a plain warning; Xms = min(4096, Xmx / 2).
+    /// about 10 GiB (Lyra's heap games), so anything from 24 GiB gets 12288; a 12 GB PC gets 8192 and a plain warning; Xms =
+    /// min(4096, Xmx / 2). Policy 4 (Dec 25 2026): a 16 GB PC (about 15.x GiB usable) gets 8192. The first report of a player's
+    /// game: 15.4 GiB in the PC, 0.3 free, 12000 MiB allowed to Java and 6.1 GiB really kept, so Windows used the disk and
+    /// everything was slow at once; the pack's living data are 5.2 to 6.1 GiB since December, and outside Java the game takes
+    /// several GiB more.
     /// </summary>
     public static JvmHeapTier TierFor(ulong totalPhysicalBytes)
     {
@@ -117,7 +124,7 @@ internal static class JvmPolicy
         }
         if (totalPhysicalBytes < 24 * GiB)
         {
-            return new JvmHeapTier("16 GB class", 10240, 4096);
+            return new JvmHeapTier("16 GB class", 8192, 4096, LowerAboveMiB: 9216);
         }
         return new JvmHeapTier("24 GB and up", 12288, 4096);
     }

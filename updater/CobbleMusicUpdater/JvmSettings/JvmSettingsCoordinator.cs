@@ -10,7 +10,7 @@ internal sealed record JvmSettingsInspection(
     JvmMergeResult Merge)
 {
     /// <summary>Reads both files as they are now. Throws <see cref="PrismIniUnsupportedException"/> for unmodelled content.</summary>
-    public static JvmSettingsInspection Read(string instanceConfigPath, string globalConfigPath, ulong totalPhysicalBytes)
+    public static JvmSettingsInspection Read(string instanceConfigPath, string globalConfigPath, ulong totalPhysicalBytes, bool mayLower = false)
     {
         byte[] instanceBytes = File.ReadAllBytes(instanceConfigPath);
         PrismIniDocument instance = PrismIniDocument.Parse(instanceBytes);
@@ -18,7 +18,7 @@ internal sealed record JvmSettingsInspection(
         PrismEffectiveSettings effective = PrismEffectiveSettings.Resolve(instance, global, totalPhysicalBytes);
         JvmDesiredState desired = JvmPolicy.DesiredFor(totalPhysicalBytes);
         return new JvmSettingsInspection(instanceBytes, instance, global, effective, desired,
-            JvmMerge.Compute(effective, desired, totalPhysicalBytes));
+            JvmMerge.Compute(effective, desired, totalPhysicalBytes, mayLower));
     }
 }
 
@@ -139,9 +139,10 @@ internal sealed class JvmSettingsCoordinator
             return NoAction("the parent chain is not a verified Prism pre-launch (prismlauncher -> [powershell ->] updater)");
         }
         int? prismMajor = _system.GetFileMajorVersion(chain.Prism.ImagePath);
-        if (prismMajor is not (10 or 11))
+        // 1.2.28: Prism 12 (stable since Dec 1 2026) keeps the same setting names, INST_ values, options and pre-launch step (its source at tag 12.0.0, compared with 11.1.1).
+        if (prismMajor is not (10 or 11 or 12))
         {
-            return NoAction($"Prism major version {prismMajor?.ToString() ?? "unknown"} is not 10 or 11");
+            return NoAction($"Prism major version {prismMajor?.ToString() ?? "unknown"} is not 10, 11 or 12");
         }
 
         // A2. Effective state, read exactly as Prism does, and the INST_JAVA_ARGS cross-check.
@@ -164,10 +165,11 @@ internal sealed class JvmSettingsCoordinator
             return NoAction($"{(File.Exists(instanceConfig) ? globalConfig : instanceConfig)} does not exist");
         }
         ulong totalPhysical = _system.TotalPhysicalMemoryBytes();
+        JvmSettingsMarker marker = JvmSettingsMarkerStore.Load(paths.LocalDataDirectory, JvmPolicy.PolicyVersion);
         JvmSettingsInspection inspection;
         try
         {
-            inspection = JvmSettingsInspection.Read(instanceConfig, globalConfig, totalPhysical);
+            inspection = JvmSettingsInspection.Read(instanceConfig, globalConfig, totalPhysical, mayLower: marker.HeapLoweredFromMiB is null);
         }
         catch (PrismIniUnsupportedException exception)
         {
@@ -196,7 +198,6 @@ internal sealed class JvmSettingsCoordinator
         {
             _log("warning: " + warning);
         }
-        JvmSettingsMarker marker = JvmSettingsMarkerStore.Load(paths.LocalDataDirectory, JvmPolicy.PolicyVersion);
         if (!merge.IsMissing)
         {
             if (JvmMarkerState.EditWasMade(marker.State))
@@ -242,10 +243,11 @@ internal sealed class JvmSettingsCoordinator
         {
             return Defer("prismlauncher.exe is not readable");
         }
-        string instancesDir = PrismDataDir.ResolveInstancesDirectory(dataDir, inspection.Global);
-        if (!PrismDataDir.SamePath(instancesDir, Path.GetDirectoryName(PrismDataDir.Normalize(paths.InstanceDirectory))!))
+        IReadOnlyList<string> instancesDirs = PrismDataDir.ResolveInstancesDirectories(dataDir, inspection.Global);
+        string parentDir = Path.GetDirectoryName(PrismDataDir.Normalize(paths.InstanceDirectory))!;
+        if (!instancesDirs.Any(directory => PrismDataDir.SamePath(directory, parentDir)))
         {
-            return Defer($"Prism's instance folder {instancesDir} does not contain this instance, so --launch would not find it");
+            return Defer($"Prism's instance folder {string.Join(", ", instancesDirs)} does not contain this instance, so --launch would not find it");
         }
         if (_system.FindProcessesByImage(chain.Prism.ImagePath).Any(process => !process.Matches(chain.Prism)))
         {
@@ -277,7 +279,8 @@ internal sealed class JvmSettingsCoordinator
             TotalPhysicalBytes = totalPhysical,
             XmxFloorMiB = desired.XmxFloorMiB,
             XmsMiB = desired.XmsMiB,
-            Flags = [.. desired.Flags.Select(flag => flag.Token)]
+            Flags = [.. desired.Flags.Select(flag => flag.Token)],
+            LowersHeap = merge.LowersHeap
         };
         string planPath = JvmSettingsPlan.PathFor(paths.LocalDataDirectory);
         string readyPath = JvmSettingsPlan.ReadyPathFor(paths.LocalDataDirectory);
@@ -308,7 +311,7 @@ internal sealed class JvmSettingsCoordinator
 
         // A9.
         _log($"restarting Prism to apply: {string.Join("; ", merge.Reasons)}.");
-        Report(JvmSettingsText.Restarting);
+        Report(merge.LowersHeap ? JvmSettingsText.Lowering : JvmSettingsText.Restarting);
         return JvmPreLaunchOutcome.RestartStarted;
     }
 

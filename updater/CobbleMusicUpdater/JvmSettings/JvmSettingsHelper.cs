@@ -31,6 +31,9 @@ internal sealed class JvmSettingsHelper
     private readonly Action<string> _log;
     private readonly IProgress<UpdateProgress>? _progress;
 
+    /// <summary>The heap the edit has just lowered, for the marker; null = it was not lowered.</summary>
+    private int? _loweredFrom;
+
     public JvmSettingsHelper(IJvmSettingsSystem system, Action<string> log, IProgress<UpdateProgress>? progress)
     {
         _system = system;
@@ -186,8 +189,8 @@ internal sealed class JvmSettingsHelper
         try
         {
             PrismIniDocument global = PrismIniDocument.Parse(File.ReadAllBytes(plan.GlobalConfigPath));
-            if (!PrismDataDir.SamePath(PrismDataDir.ResolveInstancesDirectory(dataDir, global),
-                    Path.GetDirectoryName(PrismDataDir.Normalize(plan.InstanceDirectory))!))
+            string parent = Path.GetDirectoryName(PrismDataDir.Normalize(plan.InstanceDirectory))!;
+            if (!PrismDataDir.ResolveInstancesDirectories(dataDir, global).Any(directory => PrismDataDir.SamePath(directory, parent)))
             {
                 return "Prism's instance folder does not contain the plan's instance";
             }
@@ -347,7 +350,8 @@ internal sealed class JvmSettingsHelper
         try
         {
             ulong totalPhysical = _system.TotalPhysicalMemoryBytes();
-            JvmSettingsInspection inspection = JvmSettingsInspection.Read(plan.InstanceConfigPath, plan.GlobalConfigPath, totalPhysical);
+            bool mayLower = plan.LowersHeap && JvmSettingsMarkerStore.Load(plan.LocalDataDirectory, plan.PolicyVersion).HeapLoweredFromMiB is null;
+            JvmSettingsInspection inspection = JvmSettingsInspection.Read(plan.InstanceConfigPath, plan.GlobalConfigPath, totalPhysical, mayLower);
             if (!inspection.Merge.IsMissing)
             {
                 return (true, "instance.cfg already has the recommended settings; no edit needed.");
@@ -356,6 +360,10 @@ internal sealed class JvmSettingsHelper
                 inspection.Desired, totalPhysical);
             InstanceCfgEditResult result = InstanceCfgEditor.Apply(plan.InstanceConfigPath, inspection.InstanceBytes, updated,
                 () => PrismIsRunning(plan), _system.LocalNow);
+            if (result.Written && inspection.Merge.LowersHeap)
+            {
+                _loweredFrom = inspection.Effective.HeapMiB;
+            }
             return (result.Written, $"{result.Detail} ({string.Join("; ", inspection.Merge.Reasons)}; backup {result.BackupPath}).");
         }
         catch (Exception exception) when (exception is PrismIniUnsupportedException or InvalidDataException or IOException
@@ -397,6 +405,7 @@ internal sealed class JvmSettingsHelper
     {
         marker.State = state;
         marker.Detail = detail;
+        marker.HeapLoweredFromMiB = _loweredFrom ?? marker.HeapLoweredFromMiB;
         JvmSettingsMarkerStore.Save(plan.LocalDataDirectory, marker, _system.UtcNow);
     }
 

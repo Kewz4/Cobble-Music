@@ -179,6 +179,10 @@ internal sealed partial class UpdateEngine
                 (mode, status) = await DecideAutomaticallyAsync(lite.Detection, checkOnly, token);
                 // 1.2.26: no PC gets low performance mode any more without having been asked, when somebody is there to answer.
                 if (mode == PerformanceMode.Lite && !checkOnly) (mode, status) = await AskBeforeLiteAsync(modeFile, status, token);
+                // 1.2.28: a fast PC with little memory is asked too. The first report of a player's game (Dec 25 2026): a good processor and card,
+                // 15.4 GB of memory and 0.3 of it free, so Windows used the disk while playing and everything was slow at once.
+                else if (mode == PerformanceMode.Full && !checkOnly && LittleMemory() is string little)
+                    (mode, status) = await AskBeforeLiteAsync(modeFile, little, token, PerformanceMode.Full);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -202,12 +206,14 @@ internal sealed partial class UpdateEngine
     }
 
     // The player's answer replaces the automatic pick from now on: it is written as the mode line, exactly as if the player had typed it.
-    private async Task<(PerformanceMode Mode, string Status)> AskBeforeLiteAsync(string modeFile, string status, CancellationToken token)
+    // Without an answer the pack starts as it would have without the question (otherwise).
+    private async Task<(PerformanceMode Mode, string Status)> AskBeforeLiteAsync(string modeFile, string status, CancellationToken token,
+        PerformanceMode otherwise = PerformanceMode.Lite)
     {
-        if (PerformanceQuestion.Window is null) return (PerformanceMode.Lite, status);
+        if (PerformanceQuestion.Window is null) return (otherwise, status);
         _progress?.Report(new UpdateProgress(UpdatePhase.Checking, PerformanceQuestionText.ForWindows().Title) { Detail = "" });
-        PerformanceAnswer answer = await PerformanceQuestion.AskAsync(_log, token);
-        if (answer == PerformanceAnswer.None) return (PerformanceMode.Lite, status);
+        PerformanceAnswer answer = await PerformanceQuestion.AskAsync(_log, token, otherwise: otherwise == PerformanceMode.Full ? "the full pack" : "low performance mode");
+        if (answer == PerformanceAnswer.None) return (otherwise, status);
         PerformanceMode mode = answer == PerformanceAnswer.Full ? PerformanceMode.Full : PerformanceMode.Lite;
         string word = mode == PerformanceMode.Full ? "full" : "lite";
         if (!PerformanceModeFile.WriteMode(modeFile, word, status, _log))
@@ -217,6 +223,24 @@ internal sealed partial class UpdateEngine
         }
         _log($"Performance mode: {word.ToUpperInvariant()} (the player's answer, saved in cobble-music-updater/{PerformanceModeFile.FileName}).");
         return (mode, $"the player was asked and chose {(mode == PerformanceMode.Full ? "the full pack" : "low performance mode")}. Picked: {word}.");
+    }
+
+    internal const ulong LittleMemoryBytes = 20UL * 1024 * 1024 * 1024;
+
+    // The status line of a PC under 20 GB, null = it has enough, or nobody knows.
+    private string? LittleMemory()
+    {
+        ulong bytes;
+        try { bytes = _performanceEnvironment.ReadMemoryBytes(); }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _log($"Performance check: the PC's memory could not be read ({exception.GetType().Name}: {exception.Message}); nothing is asked about it.");
+            return null;
+        }
+        if (bytes == 0 || bytes >= LittleMemoryBytes) return null;
+        string size = (bytes / (1024.0 * 1024 * 1024)).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        _log($"Performance check: this PC has {size} GB of memory (asked about low performance mode below 20).");
+        return $"this PC has {size} GB of memory; below 20 low performance mode runs better. Picked: full.";
     }
 
     // Table lookup, no measurement (round 2). Re-decided automatically only when the hardware fingerprint (processor

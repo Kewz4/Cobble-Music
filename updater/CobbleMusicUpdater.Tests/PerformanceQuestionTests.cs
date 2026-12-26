@@ -76,6 +76,34 @@ internal static partial class Program
         Equal(PerformanceMode.Lite, start.Mode, "--no-ui: low performance mode as before");
         Equal(true, start.File.Contains("\r\nmode=auto\r\n", StringComparison.Ordinal), "--no-ui: nothing is decided for the player: " + start.File);
 
+        // 1.2.28: a strong PC with little memory is asked too, once; without an answer it keeps the full pack.
+        PerformanceEnvironment Small(double gib) => new() { ReadCpuName = DonPc().ReadCpuName, ReadGpus = DonPc().ReadGpus, ReadMemoryBytes = () => (ulong)(gib * 1024 * 1024 * 1024) };
+        start = await StartAsync("16-gb-full", Small(15.4), Answers(PerformanceAnswer.Full));
+        Equal(1, asked, "15.4 GB: asked");
+        Equal(PerformanceMode.Full, start.Mode, "15.4 GB: no stays no");
+        Equal(true, start.File.Contains("\r\nmode=full\r\n", StringComparison.Ordinal), "15.4 GB: the answer is the mode line: " + start.File);
+        start = await StartAsync("16-gb-full", Small(15.4), Answers(PerformanceAnswer.Lite));
+        Equal(0, asked, "15.4 GB: nobody is asked twice");
+        Equal(PerformanceMode.Full, start.Mode, "15.4 GB: the full pack stays");
+        start = await StartAsync("16-gb-low", Small(15.4), Answers(PerformanceAnswer.Lite));
+        Equal(PerformanceMode.Lite, start.Mode, "15.4 GB: low performance mode was chosen");
+        Equal(true, start.File.Contains("\r\nmode=lite\r\n", StringComparison.Ordinal), "15.4 GB: the answer is the mode line (low): " + start.File);
+        start = await StartAsync("16-gb-closed", Small(15.4), Answers(PerformanceAnswer.None));
+        Equal(1, asked, "15.4 GB: closed without an answer");
+        Equal(PerformanceMode.Full, start.Mode, "15.4 GB: without an answer the full pack");
+        Equal(true, start.File.Contains("\r\nmode=auto\r\n", StringComparison.Ordinal) && start.File.Contains("this PC has 15.4 GB of memory", StringComparison.Ordinal), "15.4 GB: nothing decided, the file says why: " + start.File);
+        start = await StartAsync("16-gb-no-ui", Small(15.4), null);
+        Equal(PerformanceMode.Full, start.Mode, "15.4 GB, --no-ui: the full pack as before");
+        await StartAsync("16-gb-check", Small(15.4), Answers(PerformanceAnswer.Lite), checkOnly: true);
+        Equal(0, asked, "15.4 GB: a check only asks nothing");
+        await StartAsync("20-gb", Small(20), Answers(PerformanceAnswer.Lite));
+        Equal(0, asked, "20 GB is enough");
+        start = await StartAsync("memory-unread", new PerformanceEnvironment { ReadCpuName = DonPc().ReadCpuName, ReadGpus = DonPc().ReadGpus, ReadMemoryBytes = () => throw new IOException("made up") }, Answers(PerformanceAnswer.Lite));
+        Equal(0, asked, "a memory that cannot be read asks nothing");
+        Equal(PerformanceMode.Full, start.Mode, "and changes nothing");
+        start = await StartAsync("weak-and-small", new PerformanceEnvironment { ReadCpuName = JimPc().ReadCpuName, ReadGpus = JimPc().ReadGpus, ReadMemoryBytes = () => 16UL << 30 }, Answers(PerformanceAnswer.Full));
+        Equal(1, asked, "a weak PC with little memory is asked one question, not two");
+
         // No answer: closed, a window that cannot open, and nobody there. As before 1.2.26, and asked again next time.
         foreach ((string name, Func<CancellationToken, Task<PerformanceAnswer>> window) in new (string, Func<CancellationToken, Task<PerformanceAnswer>>)[]
         {
