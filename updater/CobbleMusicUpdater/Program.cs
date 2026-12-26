@@ -34,6 +34,15 @@ internal static class Program
             {
                 return VerifyUpdaterChannel(args);
             }
+            // 1.2.29: for tools/New-PrismPin.ps1, the same check every friend's updater makes of the signed Prism list.
+            if (args.Contains("--verify-prism-list", StringComparer.Ordinal))
+            {
+                PrismPin pin = PrismPinChannel.VerifyAndParse(File.ReadAllBytes(RequiredValue(args, "--verify-prism-list")),
+                    File.ReadAllBytes(RequiredValue(args, "--signature-file")), Version.Parse(BuildInfo.Version));
+                Console.WriteLine($"Kewz's Cobblemon Updater: verified signed Prism list for {pin.VersionText}"
+                    + (pin.Version > PrismPin.Compiled.Version ? "." : $"; it changes nothing, this updater already knows {PrismPin.Compiled.VersionText}."));
+                return 0;
+            }
             // [prestage] Swap helper started by a finished updater run (UpdaterPrestageSwap.cs).
             if (args.Contains(UpdaterPrestageSwap.HelperSwitch, StringComparer.Ordinal))
             {
@@ -52,6 +61,15 @@ internal static class Program
                 return JvmSettingsHelper.RunFromCommandLine(args);
             }
             // --- 1.2.18 jvm track (end) ---
+            // 1.2.29: the Prism update's helper, and its by-hand repair.
+            if (args.Length > 0 && args[0] == PrismUpdateHelper.CommandLineSwitch)
+            {
+                return PrismUpdateHelper.RunFromCommandLine(args);
+            }
+            if (args.Length > 0 && args[0] == PrismUpdateHelper.RecoverSwitch)
+            {
+                return PrismUpdateHelper.RecoverFromCommandLine(args);
+            }
 
             CommandLine options = CommandLine.Parse(args);
             if (options.PrismPrelaunch && !options.NoUi)
@@ -68,10 +86,15 @@ internal static class Program
     }
 
     // Everything one start does: the update, then the memory-settings step (1.2.18, may restart Prism and end this start),
-    // and last the note for a start with true Vulkan (1.2.24), so a start that never happens is not counted.
+    // then the look at Prism's own version (1.2.29, queues the pinned one; may restart Prism instead), and last the note for a start with true Vulkan (1.2.24), so a start that never happens is not counted.
     internal static async Task<int> RunForLaunchAsync(CommandLine options, IProgress<UpdateProgress>? progress)
     {
+        using PrismUpdateSession? prism = PrismUpdateSession.TryStart(options, Log);
         int exitCode = await JvmSettingsCoordinator.RunAfterUpdaterAsync(options, progress, RunUpdaterAsync, Log);
+        if (exitCode == 0 && prism is not null)
+        {
+            exitCode = await prism.FinishAsync(progress);
+        }
         if (exitCode == 0)
         {
             RendererNote.WriteBeforeStart(options, Log);
@@ -380,6 +403,9 @@ internal static class Program
         Console.WriteLine("  CobbleMusicUpdater.exe --verify-manifest <manifest.json> --signature-file <manifest.sig>");
         Console.WriteLine("  CobbleMusicUpdater.exe --verify-updater-channel <channel.json> --signature-file <channel.sig> --verified-output <validated.json>");
         Console.WriteLine("  CobbleMusicUpdater.exe --apply-jvm-settings <plan.json>   (started by the updater itself; never by the bootstrap)"); // 1.2.18 jvm track
+        Console.WriteLine("  CobbleMusicUpdater.exe --verify-prism-list <prism.json> --signature-file <prism.sig>"); // 1.2.29
+        Console.WriteLine("  CobbleMusicUpdater.exe --prism-update <plan.json>   (started by the updater itself)"); // 1.2.29
+        Console.WriteLine("  CobbleMusicUpdater.exe --prism-update-recover <Prism's folder>   (finishes or undoes an interrupted Prism update)"); // 1.2.29
     }
 }
 

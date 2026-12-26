@@ -19,7 +19,9 @@ internal enum UpdatePhase
 
 
     // 1.2.18 jvm track: status texts of the memory-settings feature (JvmSettings/JvmSettingsText.cs).
-    MemorySettings
+    MemorySettings,
+    // 1.2.29: the Prism update's own texts (PrismUpdate/PrismUpdateText.cs); they always bring their second line.
+    PrismUpdate
 }
 
 internal sealed record UpdateProgress(

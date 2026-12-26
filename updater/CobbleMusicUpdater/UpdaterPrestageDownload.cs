@@ -19,13 +19,17 @@ internal sealed class PrestageDownloader
     private readonly TimeSpan _inactivityTimeout;
     private readonly IReadOnlyList<TimeSpan> _retryDelays;
     private readonly Action<string> _log;
+    private readonly Func<string, long, string, bool> _isExact;
 
-    public PrestageDownloader(HttpClient http, TimeSpan inactivityTimeout, IReadOnlyList<TimeSpan> retryDelays, Action<string> log)
+    /// <param name="isExact">1.2.29: the test for a file that is not an executable (Prism's zip); null = the signed updater's test.</param>
+    public PrestageDownloader(HttpClient http, TimeSpan inactivityTimeout, IReadOnlyList<TimeSpan> retryDelays, Action<string> log,
+        Func<string, long, string, bool>? isExact = null)
     {
         _http = http;
         _inactivityTimeout = inactivityTimeout;
         _retryDelays = retryDelays;
         _log = log;
+        _isExact = isExact ?? UpdaterPrestage.IsExactExecutable;
     }
 
     /// <summary>Downloads into <paramref name="partialPath"/> and moves it to <paramref name="finalPath"/> only after exact verification.</summary>
@@ -42,7 +46,7 @@ internal sealed class PrestageDownloader
             try
             {
                 await DownloadOnceAsync(source, partialPath, expectedSize, cancellationToken);
-                if (!UpdaterPrestage.IsExactExecutable(partialPath, expectedSize, expectedSha256))
+                if (!_isExact(partialPath, expectedSize, expectedSha256))
                 {
                     throw new PrestageIntegrityException("Downloaded updater does not match the signed channel size, SHA-256, or executable format.");
                 }
