@@ -295,6 +295,8 @@ internal sealed class JvmSettingsHelper
 
         // B9-B10. The marker is written before the relaunch so the relaunched pre-launch always sees it.
         SaveMarker(plan, marker, edited ? JvmMarkerState.Relaunched : JvmMarkerState.Failed, detail);
+        // 1.2.29: Prism is closed right now, so a new Prism that is ready goes in with the same restart.
+        PrismUpdateHelper.PutInDuringMemoryRestart(_system, plan.PrismExePath, plan.DataDirectory, _log, _progress);
         Report(JvmSettingsText.Reopening);
         PrismRelaunchMethod method = _system.Relaunch(plan.PrismExePath, plan.RelaunchArguments,
             Path.GetDirectoryName(plan.PrismExePath)!, plan.DataDirEnvironment, _log);

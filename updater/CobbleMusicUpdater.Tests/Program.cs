@@ -14,6 +14,7 @@ internal static partial class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == PrismUpdateTests.ExitProbe) { return await PrismUpdateTests.RunExitProbeAsync(args[1]); } // 1.2.29
         // [prestage] fixture/verifier-double entry for tests/Test-UpdaterPrestageBootstrap.ps1 (PrestageTests.cs)
         if (PrestageFixtureCli.Handles(args)) { return await PrestageFixtureCli.RunAsync(args); }
         // [/prestage]
@@ -21,6 +22,11 @@ internal static partial class Program
         try
         {
             Directory.CreateDirectory(tempRoot);
+            if (args.Length == 1 && args[0] == "--prism-update-tests")
+            {
+                await PrismUpdateTests.RunAsync(Path.Combine(tempRoot, "prism-update")); // 1.2.29, only these
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--convergence-regressions")
             {
                 await TestCatalogConvergenceAsync(Path.Combine(tempRoot, "catalog"));
@@ -122,6 +128,7 @@ internal static partial class Program
             await TestCrossVolumeTransactionRecoveryAsync(Path.Combine(tempRoot, "cross-volume"));
             await LockV2Tests.RunAsync(Path.Combine(tempRoot, "lock-v2")); // [lock-v2]
             await PrestageTests.RunAllAsync(Path.Combine(tempRoot, "prestage")); // [prestage]
+            await PrismUpdateTests.RunAsync(Path.Combine(tempRoot, "prism-update")); // 1.2.29 (PrismUpdateTests.cs)
             Console.WriteLine("Schema-v2 delta, release-chain, exact-baseline adoption, base-integrity, and journal commit-boundary checks passed.");
             return 0;
         }

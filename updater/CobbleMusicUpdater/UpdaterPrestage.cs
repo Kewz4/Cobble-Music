@@ -618,7 +618,7 @@ internal sealed class UpdaterPrestageSession : IDisposable
         _http.Dispose();
     }
 
-    private static HttpClient CreateHttpClient()
+    internal static HttpClient CreateHttpClient()
     {
         var http = new HttpClient(new HttpClientHandler
         {

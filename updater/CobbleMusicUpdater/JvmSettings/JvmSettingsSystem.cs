@@ -145,15 +145,16 @@ internal sealed class WindowsJvmSettingsSystem : IJvmSettingsSystem
     public ProcessIdentity? StartHelper(string planPath)
     {
         string? exe = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exe))
-        {
-            return null;
-        }
+        return string.IsNullOrEmpty(exe) ? null : StartWithoutHandles(exe, [JvmSettingsHelper.CommandLineSwitch, planPath]);
+    }
+
+    internal static ProcessIdentity? StartWithoutHandles(string exe, IReadOnlyList<string> arguments)
+    {
         // Plain CreateProcess with bInheritHandles=FALSE: when Prism runs the updater directly (legacy command), the updater's
         // standard handles are Prism's pre-launch pipes, and the helper must not keep them open after the updater exits.
         // The helper stays in the pre-launch PowerShell's job (no limits, no kill-on-close); that PowerShell is terminated to
         // abort the launch, so nothing waits on the job.
-        var commandLine = new StringBuilder(PrismArgs.JoinWindowsArguments([exe, JvmSettingsHelper.CommandLineSwitch, planPath]));
+        var commandLine = new StringBuilder(PrismArgs.JoinWindowsArguments([exe, .. arguments]));
         var startup = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
         if (!CreateProcessW(exe, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero,
                 Path.GetDirectoryName(exe), ref startup, out ProcessInformation information))
@@ -206,7 +207,7 @@ internal sealed class WindowsJvmSettingsSystem : IJvmSettingsSystem
     /// IShellWindows::FindWindowSW). explorer.exe creates the process, so it is outside the pre-launch PowerShell's job and
     /// gets the user's normal environment instead of Prism's pre-launch one.
     /// </summary>
-    private static void ExplorerShellExecute(string file, string parameters, string directory)
+    internal static void ExplorerShellExecute(string file, string parameters, string directory)
     {
         Type shellWindowsType = Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"), throwOnError: true)!;
         object shellWindowsObject = Activator.CreateInstance(shellWindowsType)

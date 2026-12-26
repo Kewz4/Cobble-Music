@@ -404,6 +404,45 @@ in the handoff hub. The fake-Prism integration harness is
 `updater/JvmSettings.FakePrism/Run-FakePrismJvmIntegration.ps1` (never point it
 at a real Prism folder).
 
+## Prism Launcher's own update (1.2.29)
+
+A friend never has to update Prism by hand. At the end of the pre-launch step
+the updater compares the Prism that started it with **one pinned version that
+was tried with the pack** (12.0.0 in 1.2.29), never simply the newest.
+
+- **Older than the pin:** the game starts as always. A helper started through
+  Explorer (the bootstrap waits for everything inside the launch) fetches the
+  official portable zip, checks size and SHA-256, unpacks it beside the old
+  program and lets the new `prismlauncher.exe --version` name itself. When no
+  `prismlauncher.exe` runs and no program file is in use (a game keeps
+  `jars\NewLaunch.jar` open), it exchanges the program files by renaming them
+  inside Prism's folder and checks every one.
+- **Prism was never closed, or the PC was switched off with it:** the next
+  Play restarts Prism once, together with the memory step if that one needs a
+  restart too.
+- **Two kinds are changed:** portable (`portable.txt` or `UserData`) and
+  installed by Setup or winget (`uninstall.exe`). Left alone with one line in
+  `updater.log`: no right to write, Scoop, store package, ARM, Wine, anything
+  else, and Prism older than 9.
+- **Build:** the one that is installed. MSVC only when Microsoft's runtime on
+  the PC is new enough and the program starts, otherwise MinGW.
+- **Prism's Setup is not used.** Run silently it first starts the old
+  uninstaller, which also deletes the player's desktop shortcut, ends every
+  Prism on the PC, and the MSVC one asks for administrator rights.
+- **Safety:** the old program stays in `backup_<old>-before-<new>` with copies
+  of `prismlauncher.cfg`, `instgroups.json` and every `instance.cfg`, and is
+  deleted three days later. Accounts are never opened, copied or named. A
+  failure puts the old program back; an interruption is found by
+  `.kewz-prism-update.json` and finished or undone at the next start. If Prism
+  does not open at all, a file to double-click lies in its folder. Three
+  failures end the tries for that version. The opt-out file of the memory
+  settings counts here too.
+
+A later version needs no new updater: `tools/New-PrismPin.ps1 -Version <x.y.z>`
+writes and signs `updater/channel/prism.json` and `prism.sig`; commit both to
+`main`. It is a document of its own because older updaters and the pinned
+bootstrap read `stable.json` and `next.json` strictly.
+
 ## Why releases are chunked
 
 GitHub limits individual Release assets to under 2 GiB. The current Reactive
