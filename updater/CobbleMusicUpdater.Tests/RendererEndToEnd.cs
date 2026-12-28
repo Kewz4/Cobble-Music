@@ -121,6 +121,35 @@ internal static partial class Program
             host.Down = false;
             await StartAsync("10. with internet again");
             Folder(1, true, "laid at last");
+
+            // 1.2.30: with the newest release installed only its own list is read; anything to do takes every published release again.
+            async Task WayAsync(string what, bool all, bool trueVulkan = true)
+            {
+                int before = File.ReadAllText(log).Length;
+                await StartAsync(what);
+                string said = File.ReadAllText(log)[before..];
+                Equal(all, said.Contains("Checking all published releases...", StringComparison.Ordinal), what + ": which lists\n" + said);
+                Folder(1, trueVulkan, what);
+            }
+            string core = PathSafety.CombineUnder(game, "mods/Cobblemon.jar"), state = Path.Combine(paths.InstallationDirectory, "state.json");
+            await WayAsync("11. nothing to do", all: false);
+            File.Delete(core);
+            await WayAsync("12. a file is missing", all: true);
+            await WayAsync("13. and is there again", all: false);
+            byte[] wrong = File.ReadAllBytes(core);
+            wrong[^1] ^= 1;
+            File.WriteAllBytes(core, wrong);
+            await WayAsync("14. a file of the right size with a wrong byte", all: true);
+            Choose("standard");
+            await WayAsync("15. the normal version again", all: false, trueVulkan: false);
+            Choose("true_vulkan");
+            await WayAsync("16. true Vulkan again, out of the store", all: false);
+            string known = File.ReadAllText(state);
+            Equal(true, known.Contains("fullyCheckedManifest", StringComparison.Ordinal), "the state says that everything was compared once");
+            File.WriteAllText(state, System.Text.RegularExpressions.Regex.Replace(known, "\\s*\"fullyCheckedManifest\": \"[0-9a-f]+\",", ""));
+            Equal(false, File.ReadAllText(state).Contains("fullyCheckedManifest", StringComparison.Ordinal), "a state of an older updater does not");
+            await WayAsync("17. the first start after the updater's own update", all: true);
+            await WayAsync("18. and the next one", all: false);
             File.WriteAllText(log + ".copy", File.ReadAllText(log));
         }
         finally

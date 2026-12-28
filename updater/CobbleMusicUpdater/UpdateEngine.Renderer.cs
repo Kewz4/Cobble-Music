@@ -452,7 +452,7 @@ internal sealed partial class UpdateEngine
             RemoteRelease origin = catalog.Where(release => CarriedBy(release, missing).Count > 0)
                 .OrderByDescending(release => CarriedBy(release, missing).Count)
                 .ThenBy(release => release.Manifest.Payload!.Size).FirstOrDefault()
-                ?? throw new InvalidDataException($"No published release carries {missing[0].Path}");
+                ?? throw (OnlyNewest ? new WholeCatalogNeededException() : new InvalidDataException($"No published release carries {missing[0].Path}"));
             List<ManifestFile> files = CarriedBy(origin, missing);
             await DownloadRendererFilesAsync(origin, files, token);
             missing.RemoveAll(files.Contains);
@@ -461,6 +461,15 @@ internal sealed partial class UpdateEngine
 
     private async Task DownloadRendererFilesAsync(RemoteRelease origin, List<ManifestFile> files, CancellationToken token)
     {
+        // 1.2.30: the jars alone when that is less than the parts around them.
+        Directory.CreateDirectory(_paths.LocalDataDirectory);
+        using (var ranges = new ReleaseClient(TimeSpan.FromSeconds(_configuration.NetworkTimeoutSeconds)))
+        {
+            AttachDownloadDiagnostics(ranges);
+            RangePlan? plan = await PlanRangesAsync(ranges, origin, files.Select(file => (RendererSetPolicy.PayloadPath(file.Path), file)).ToList(), token);
+            if (plan is not null && await TakeByRangesAsync(ranges, plan, (file, input) => PutInStoreAsync(file, input, token),
+                    (done, network) => Report(new UpdateProgress(UpdatePhase.Downloading, RendererText.GettingReady, done, plan.Total, NetworkBytes: network)), token)) return;
+        }
         string parts = Path.Combine(PayloadFolder(origin), "parts");
         Directory.CreateDirectory(_paths.LocalDataDirectory);
         PathSafety.AssertNoReparsePointsOnTargetPath(_paths.LocalDataDirectory, Path.Combine(parts, "part"));

@@ -25,10 +25,18 @@ internal sealed class UpdaterConfiguration
     ];
 }
 
+// 1.2.30: a start with the newest release alone found something to do (UpdateEngine.OnlyNewest).
+internal sealed class WholeCatalogNeededException : Exception;
+
 internal sealed class InstalledState
 {
     public int SchemaVersion { get; set; } = 1;
     public string Version { get; set; } = "";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool InstalledFirst { get; set; }
+    // 1.2.30: the installed release whose files were compared with the lists of all published releases; a start of it needs only its own.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? FullyCheckedManifest { get; set; }
     public string ManifestSha256 { get; set; } = "";
     public DateTimeOffset AppliedAtUtc { get; set; }
     public List<ManagedFileState> ManagedFiles { get; set; } = [];

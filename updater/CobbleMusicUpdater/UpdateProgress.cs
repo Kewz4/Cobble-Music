@@ -67,6 +67,9 @@ internal sealed class DownloadProgressScope
         TotalBytes -= bytes;
     }
 
+    // What was left out has to be downloaded after all.
+    internal void IncludeAgain(long bytes) => TotalBytes = checked(TotalBytes + bytes);
+
     internal UpdateProgress ForPart(PartDownloadProgress partProgress) =>
         UpdateEngine.CreateDownloadProgress(
             CompletedBytes,

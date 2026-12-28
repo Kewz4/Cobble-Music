@@ -23,17 +23,52 @@ internal sealed partial class UpdateEngine
         path.Equals("config/gravels-extended-battles.toml", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".rpo", StringComparison.OrdinalIgnoreCase);
 
+    // 1.2.30: the catalog holds only the newest release, which is installed and was compared with all published ones once (InstalledState.
+    // FullyCheckedManifest). Enough to see that nothing is to be done; for anything else the start begins again with the whole catalog.
+    internal bool OnlyNewest { get; init; }
+
     // Reconcile only signed managed destinations. Player defaults stay create-only.
     // The transaction retains every displaced file in its recovery directory.
-    internal async Task ConvergeToLatestAsync(IReadOnlyList<RemoteRelease> catalog,
+    private bool _firstPending;
+    private bool _firstInstalled;
+
+    internal async Task ConvergeToLatestAsync(IReadOnlyList<RemoteRelease> catalog, bool checkOnly, CancellationToken token)
+    {
+        _firstPending = false;
+        try { await ConvergeCandidateAsync(catalog, checkOnly, token); }
+        catch (Exception e) when (_firstPending && !token.IsCancellationRequested
+            && !File.Exists(TransactionStore.JournalPath(_paths)))
+        {
+            _log($"First release failed before install ({e.GetType().Name}). Retrying public catalog.");
+            _firstPending = false;
+            await ConvergeCandidateAsync(catalog.Where(r => !r.Release.Prerelease).ToArray(), checkOnly, token);
+        }
+    }
+
+    private async Task ConvergeCandidateAsync(IReadOnlyList<RemoteRelease> catalog,
         bool checkOnly, CancellationToken token)
     {
         if (catalog.Count == 0)
             throw new InvalidDataException("No signed modpack release could be verified. Launch is blocked.");
-        foreach (RemoteRelease release in catalog) ValidateRemoteRelease(release);
+        try
+        {
+            Parallel.ForEach(catalog, new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 6), CancellationToken = token }, ValidateRemoteRelease);
+        }
+        catch (AggregateException exception) when (exception.InnerException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception.InnerException).Throw();
+        }
         RemoteRelease latest = catalog.OrderByDescending(r => Version.Parse(r.Manifest.Version)).First();
         UpdateManifest target = latest.Manifest;
         InstalledState state = LocalStateStore.LoadState(_paths);
+        _firstInstalled = latest.Release.Prerelease;
+        _firstPending = _firstInstalled && catalog.Any(r => !r.Release.Prerelease);
+        if (state.InstalledFirst && VersionPolicy.TryParseCanonical(state.Version, out Version? held)
+            && held > Version.Parse(target.Version))
+        {
+            _log($"Keeping first release {held} until public catches up.");
+            return;
+        }
         if (IsDowngradeOrMutation(state, target, latest.ManifestSha256))
             throw new InvalidDataException($"Published {target.Version} cannot validate local {state.Version}: downgrade or changed manifest identity.");
         // 1.2.22: decide lite/full first (never throws except for cancellation), so a mod lite keeps switched off
@@ -60,7 +95,7 @@ internal sealed partial class UpdateEngine
         var appliedRevisions = state.AppliedPlayerSettingMigrationIds.ToHashSet(StringComparer.Ordinal);
         bool profileRevisionPending = target.Files.Where(f => IsOfficialPackProfile(f.Path))
             .Any(f => !appliedRevisions.Contains(ProfileRevisionId(f)));
-        int checkedFiles = 0;
+        var compared = new List<(ManifestFile File, string Local)>();
         foreach (ManifestFile file in target.Files)
         {
             token.ThrowIfCancellationRequested();
@@ -75,12 +110,16 @@ internal sealed partial class UpdateEngine
                 continue;
             }
             if (IsOutForTrueVulkan(file.Path)) continue; // in the store on purpose
-            if (!await MatchesLocalAsync(file, token) && !await IsSatisfiedByDisabledCopyAsync(file, token))
-            {
-                needed.Add(file);
-                _log($"Repair needed: {file.Path}");
-            }
-            Report(UpdatePhase.Validating, "Checking installed file contents", 0, 0, ++checkedFiles, target.Files.Count);
+            compared.Add((file, SafeLocal(file.Path)));
+        }
+        IReadOnlyDictionary<string, string> hashes = await HashInstalledAsync(compared,
+            read => Report(UpdatePhase.Validating, "Checking installed file contents", 0, 0, read, target.Files.Count), token);
+        foreach ((ManifestFile file, string local) in compared)
+        {
+            bool matches = hashes.TryGetValue(local, out string? hash) ? PathSafety.IsExpectedHash(hash, file.Sha256) : await MatchesLocalAsync(file, token);
+            if (matches || await IsSatisfiedByDisabledCopyAsync(file, token)) continue;
+            needed.Add(file);
+            _log($"Repair needed: {file.Path}");
         }
         var seeds = new List<ManifestFile>();
         var offered = state.OfferedSeedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -107,16 +146,22 @@ internal sealed partial class UpdateEngine
             && PathSafety.IsExpectedHash(state.ManifestSha256, latest.ManifestSha256);
         bool corrective = await HasPendingCorrectiveWorkAsync(target, state, token);
         var duplicates = needed.Count == 0
-            ? await FindConflictingModsAsync(target, null, token) : new List<LegacyCleanupFile>();
+            ? await FindConflictingModsAsync(target, null, hashes, token) : new List<LegacyCleanupFile>();
         List<LegacyCleanupFile> retired = await FindRetiredOfficialFilesAsync(catalog, target, token);
         retired.AddRange((await FindLeftRendererFilesAsync(catalog, target, token))
             .Where(left => !retired.Any(known => known.Path.Equals(left.Path, StringComparison.OrdinalIgnoreCase))));
         if (needed.Count == 0 && seeds.Count == 0 && duplicates.Count == 0 && retired.Count == 0
             && sameIdentity && !corrective && !profileRevisionPending)
         {
+            if (!OnlyNewest && !PathSafety.IsExpectedHash(state.FullyCheckedManifest ?? "", latest.ManifestSha256) && !checkOnly)
+            {
+                state.FullyCheckedManifest = latest.ManifestSha256;
+                await LocalStateStore.SaveStateAsync(_paths, state, token);
+            }
             _log($"Verified release {target.Version} inventory; applied Packed Packs revisions preserve their mutable runtime settings.");
             return $"Verified {target.Version} — starting Minecraft.";
         }
+        if (OnlyNewest) throw new WholeCatalogNeededException();
         _log($"Converging directly to {target.Version}: {needed.Count} managed repairs and {seeds.Count} defaults.");
         if (checkOnly)
         {
@@ -129,17 +174,26 @@ internal sealed partial class UpdateEngine
         Directory.CreateDirectory(incoming);
         List<ManifestFile> stored = await StageFromStoreAsync(needed, incoming, token);
         Dictionary<RemoteRelease, List<ManifestFile>> groups = ChooseSourcingPlan(catalog, needed.Except(stored).Concat(seeds), token);
+        // 1.2.30: first the lists of all packages at once, so that the card counts the right bytes from the beginning.
+        using var ranges = new ReleaseClient(TimeSpan.FromSeconds(_configuration.NetworkTimeoutSeconds));
+        AttachDownloadDiagnostics(ranges);
+        Report(UpdatePhase.Downloading, "Checking what this update needs");
+        Dictionary<RemoteRelease, RangePlan> plans = (await Task.WhenAll(groups
+                .Where(g => !File.Exists(Path.Combine(PayloadFolder(g.Key), "payload.zip")))
+                .Select(g => PlanRangesAsync(ranges, g.Key, g.Value.Select(file => (file.Path, file)).ToList(), token))))
+            .OfType<RangePlan>().ToDictionary(plan => plan.Origin);
+        long DownloadBytes(RemoteRelease release) => plans.TryGetValue(release, out RangePlan? plan) ? plan.Total : CalculatePayloadDownloadBytes(release.Manifest);
         _log("Sourcing plan: " + string.Join(", ", groups.OrderBy(g => Version.Parse(g.Key.Manifest.Version))
             .Select(g => $"{g.Key.Manifest.Version} ({g.Key.Manifest.Payload!.Size / (1024 * 1024)} MiB payload, {g.Value.Count} files)"))
-            + $"; {SourcingPlanBytes(groups) / (1024 * 1024)} MiB to download.");
+            + $"; {groups.Keys.Sum(DownloadBytes) / (1024D * 1024):0.0} MiB to download.");
         long requiredSpace = checked(needed.Concat(seeds).Sum(f => f.Size) * 2
             + groups.Keys.Sum(r => r.Manifest.Payload!.Size) + DiskReserveBytes);
         if (new DriveInfo(Path.GetPathRoot(work)!).AvailableFreeSpace < requiredSpace)
             throw new IOException($"The updater needs {requiredSpace / (1024 * 1024)} MiB of staging/rollback space.");
-        var progress = new DownloadProgressScope(groups.Keys.Sum(r => CalculatePayloadDownloadBytes(r.Manifest)));
+        var progress = new DownloadProgressScope(groups.Keys.Sum(DownloadBytes));
         foreach ((RemoteRelease origin, List<ManifestFile> files) in groups)
-            await StageConvergenceFilesAsync(origin, files, incoming, progress, token);
-        if (needed.Count != 0) duplicates = await FindConflictingModsAsync(target, incoming, token);
+            await StageConvergenceFilesAsync(origin, files, plans.GetValueOrDefault(origin), ranges, incoming, progress, token);
+        if (needed.Count != 0) duplicates = await FindConflictingModsAsync(target, incoming, hashes, token);
         // Explicit signed delta removals also apply when an old base was never
         // installed. Only exact old bytes qualify; player-modified files do not.
         duplicates.AddRange(target.DeletedFiles
@@ -148,6 +202,7 @@ internal sealed partial class UpdateEngine
         duplicates.AddRange(retired.Where(r => !duplicates.Any(d => d.Path.Equals(r.Path, StringComparison.OrdinalIgnoreCase))));
         // These are signed historical defaults, not permission to manage settings.
         state.OfferedSeedPaths = offered.Where(HistoricalManifestPolicy.IsLedgerPathAllowed).ToList();
+        _firstPending = false;
         await ApplyTransactionAsync(target, latest.ManifestSha256, incoming, state, null,
             token, reconciledFiles: needed, reconciledCleanup: duplicates);
         TryDeleteDirectory(work);
@@ -207,6 +262,27 @@ internal sealed partial class UpdateEngine
         return local;
     }
 
+    // By content what lies there in the right size (another size needs no look). LargeFiles.cs: not the two music packs at every start.
+    private async Task<IReadOnlyDictionary<string, string>> HashInstalledAsync(IReadOnlyCollection<(ManifestFile File, string Local)> files, Action<int> done,
+        CancellationToken token)
+    {
+        var known = new LargeFiles(_paths);
+        var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var compare = new List<string>();
+        foreach ((ManifestFile file, string local) in files)
+        {
+            if (!HasSize(local, file.Size)) continue;
+            if (LargeFiles.Counts(file) && known.Known(local) is { } sha256) hashes[local] = sha256;
+            else compare.Add(local);
+        }
+        foreach ((string local, string sha256) in await FileHashes.CalculateAsync(compare, done, token)) hashes[local] = sha256;
+        known.Remember(files.Where(item => LargeFiles.Counts(item.File) && compare.Contains(item.Local) && hashes.TryGetValue(item.Local, out string? sha256)
+            && PathSafety.IsExpectedHash(sha256, item.File.Sha256)).Select(item => (item.Local, hashes[item.Local])));
+        return hashes;
+    }
+
+    private static bool HasSize(string path, long size) => new FileInfo(path) is { Exists: true } file && file.Length == size;
+
     private async Task<bool> MatchesLocalAsync(ManifestFile file, CancellationToken token)
     {
         string path = SafeLocal(file.Path);
@@ -251,8 +327,9 @@ internal sealed partial class UpdateEngine
         return result;
     }
 
+    // `hashes`: what this start has already calculated of the installed files.
     private async Task<List<LegacyCleanupFile>> FindConflictingModsAsync(UpdateManifest target,
-        string? incoming, CancellationToken token)
+        string? incoming, IReadOnlyDictionary<string, string> hashes, CancellationToken token)
     {
         var canonical = target.Files.Where(f => f.Path.StartsWith("mods/", StringComparison.OrdinalIgnoreCase)
             && f.Path.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) && !PathSafety.IsOptionalPlayerMod(f.Path)).ToList();
@@ -275,7 +352,8 @@ internal sealed partial class UpdateEngine
                 if (!await IsSatisfiedByDisabledCopyAsync(file, token)) continue;
                 selected = local + ".disabled";
             }
-            await VerifyFileAsync(selected, file.Size, file.Sha256, file.Path, token);
+            if (!(selected == local && HasSize(local, file.Size) && hashes.TryGetValue(local, out string? known) && PathSafety.IsExpectedHash(known, file.Sha256)))
+                await VerifyFileAsync(selected, file.Size, file.Sha256, file.Path, token);
             string? id = ReadFabricModId(selected);
             if (id is null) continue;
             if (ids.TryGetValue(id, out string? existing))
@@ -323,14 +401,34 @@ internal sealed partial class UpdateEngine
         catch (JsonException) { return null; }
     }
 
-    private async Task StageConvergenceFilesAsync(RemoteRelease origin, List<ManifestFile> files,
-        string incoming, DownloadProgressScope progress, CancellationToken token)
+    private async Task StageConvergenceFilesAsync(RemoteRelease origin, List<ManifestFile> files, RangePlan? plan,
+        ReleaseClient ranges, string incoming, DownloadProgressScope progress, CancellationToken token)
     {
         UpdatePayload payload = origin.Manifest.Payload!;
         string work = Path.Combine(_paths.LocalDataDirectory, "staging", origin.ManifestSha256);
         PathSafety.AssertNoReparsePointsOnTargetPath(_paths.LocalDataDirectory, work);
         Directory.CreateDirectory(work);
         string archive = Path.Combine(work, "payload.zip");
+
+        async Task WriteIncomingAsync(ManifestFile file, Stream input)
+        {
+            string destination = PathSafety.CombineUnder(incoming, file.Path);
+            PathSafety.AssertNoReparsePointsOnTargetPath(incoming, destination);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            await using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
+                await input.CopyToAsync(output, token);
+            await VerifyFileAsync(destination, file.Size, file.Sha256, file.Path, token);
+        }
+
+        if (plan is not null)
+        {
+            if (await TakeByRangesAsync(ranges, plan, WriteIncomingAsync, (done, network) => Report(progress.ForPart(new PartDownloadProgress(done, network))), token))
+            {
+                progress.CompletePart(plan.Total, plan.Total);
+                return;
+            }
+            progress.IncludeAgain(CalculatePayloadDownloadBytes(origin.Manifest) - plan.Total);
+        }
         if (!await TryReuseVerifiedArchiveAsync(archive, payload, token))
         {
             string parts = Path.Combine(work, "parts");
@@ -340,9 +438,9 @@ internal sealed partial class UpdateEngine
             foreach (PayloadPart part in payload.Parts)
             {
                 _log($"Downloading repair source {origin.Manifest.Version}/{part.Name}...");
-                long network = await DownloadVerifiedPartAsync(client, origin.AssetUrls[part.Name], part,
+                long partNetwork = await DownloadVerifiedPartAsync(client, origin.AssetUrls[part.Name], part,
                     Path.Combine(parts, part.Name), p => Report(progress.ForPart(p)), token);
-                progress.CompletePart(part.Size, network);
+                progress.CompletePart(part.Size, partNetwork);
             }
             await CombinePartsAndDeleteAsync(payload.Parts, parts, archive, token);
             await VerifyFileAsync(archive, payload.Size, payload.Sha256, "repair archive", token);
@@ -356,13 +454,8 @@ internal sealed partial class UpdateEngine
             if (entries.Count != 1 || entries[0].Length != file.Size
                 || ((entries[0].ExternalAttributes >> 16) & 0xF000) == 0xA000)
                 throw new InvalidDataException($"Signed repair archive has invalid entry: {file.Path}");
-            string destination = PathSafety.CombineUnder(incoming, file.Path);
-            PathSafety.AssertNoReparsePointsOnTargetPath(incoming, destination);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            await using (Stream input = entries[0].Open())
-            await using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
-                await input.CopyToAsync(output, token);
-            await VerifyFileAsync(destination, file.Size, file.Sha256, file.Path, token);
+            await using Stream input = entries[0].Open();
+            await WriteIncomingAsync(file, input);
         }
     }
 }

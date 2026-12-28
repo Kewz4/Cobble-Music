@@ -142,34 +142,50 @@ internal static class Program
             // 1.2.18 net track: log + retry notice + verified metadata cache.
             releaseClient.AttachReleaseCheck(paths, Log, message => Report(progress, UpdatePhase.Checking, message));
 
-            IReadOnlyList<RemoteRelease> releaseChain;
-            try
+            // 1.2.30: first only with the newest release (ReleaseClient.IsNewestInstalledAsync). A player on the first lane always looks at all.
+            bool onlyNewest = !options.CheckOnly && !ReleaseClient.WantsFirst(paths.MinecraftDirectory);
+            while (true)
             {
-                Log("Checking GitHub Releases...");
-                releaseChain = await releaseClient.GetUpdateChainAsync(configuration, installedState, run.Token);
-            }
-            catch (Exception exception) when (!run.Token.IsCancellationRequested && configuration.AllowOfflineLaunch && IsExpectedNetworkFailure(exception))
-            {
-                // Offline success is permitted only during the initial release check.
-                // 1.2.18 net track: HTTP status/rate-limit detail in the log and on the card.
-                Log($"Initial release check is unavailable ({ReleaseCheckDiagnostics.Describe(exception)}); offline launch is enabled, so starting the local pack without verifying updates.");
-                if (RendererChoice.WaitsForConnection(paths))
+                IReadOnlyList<RemoteRelease> releaseChain;
+                try
                 {
-                    card.Say(RendererText.NeedsConnection, RendererText.CouldNotLayDetail); // 1.2.24
+                    Log("Checking GitHub Releases...");
+                    if (onlyNewest) onlyNewest = await releaseClient.IsNewestInstalledAsync(configuration, installedState, run.Token);
+                    if (!onlyNewest) Log("Checking all published releases...");
+                    releaseChain = onlyNewest ? [] : await releaseClient.GetUpdateChainAsync(configuration, installedState, run.Token);
                 }
-                Report(progress, UpdatePhase.Fallback, ReleaseCheckDiagnostics.FallbackCardMessage(exception));
-                return 0;
-            }
-            catch (Exception exception) when (!run.Token.IsCancellationRequested && IsExpectedNetworkFailure(exception))
-            {
-                Log($"GitHub is unavailable ({exception.GetType().Name}) and offline launch is disabled.");
-                // [lock-v2] Make the policy's "blocked" true under the pinned bootstrap.
-                return RunOutcomes.Blocked(options, progress, Log, "Couldn’t verify updates — launch is blocked by updater policy.",
-                    NetworkFailureExitCode(configuration, exception));
-            }
+                catch (Exception exception) when (!run.Token.IsCancellationRequested && configuration.AllowOfflineLaunch && IsExpectedNetworkFailure(exception))
+                {
+                    // Offline success is permitted only during the initial release check.
+                    // 1.2.18 net track: HTTP status/rate-limit detail in the log and on the card.
+                    Log($"Initial release check is unavailable ({ReleaseCheckDiagnostics.Describe(exception)}); offline launch is enabled, so starting the local pack without verifying updates.");
+                    if (RendererChoice.WaitsForConnection(paths))
+                    {
+                        card.Say(RendererText.NeedsConnection, RendererText.CouldNotLayDetail); // 1.2.24
+                    }
+                    Report(progress, UpdatePhase.Fallback, ReleaseCheckDiagnostics.FallbackCardMessage(exception));
+                    return 0;
+                }
+                catch (Exception exception) when (!run.Token.IsCancellationRequested && IsExpectedNetworkFailure(exception))
+                {
+                    Log($"GitHub is unavailable ({exception.GetType().Name}) and offline launch is disabled.");
+                    // [lock-v2] Make the policy's "blocked" true under the pinned bootstrap.
+                    return RunOutcomes.Blocked(options, progress, Log, "Couldn’t verify updates — launch is blocked by updater policy.",
+                        NetworkFailureExitCode(configuration, exception));
+                }
 
-            var engine = new UpdateEngine(paths, configuration, Log, progress, releaseClient.VerifiedReleases);
-            await engine.CheckAndUpdateAsync(releaseChain, options.CheckOnly, run.Token);
+                await releaseClient.IncludeFirstAsync(paths, configuration, installedState, run.Token);
+                var engine = new UpdateEngine(paths, configuration, Log, progress, releaseClient.VerifiedReleases) { OnlyNewest = onlyNewest };
+                try
+                {
+                    await engine.CheckAndUpdateAsync(releaseChain, options.CheckOnly, run.Token);
+                    break;
+                }
+                catch (WholeCatalogNeededException)
+                {
+                    onlyNewest = false; // nothing was changed yet; the same start once more with every published release
+                }
+            }
             // [prestage] Only after a successful run: bounded wait, then start the swap helper if a verified updater is staged.
             if (prestage is not null)
             {
