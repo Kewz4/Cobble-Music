@@ -740,6 +740,8 @@ internal sealed partial class UpdateEngine
         nextAppliedMigrationIds.UnionWith(manifest.Files.Where(file => IsOfficialPackProfile(file.Path)).Select(ProfileRevisionId));
         var newState = new InstalledState
         {
+            InstalledFirst = _firstInstalled,
+            FullyCheckedManifest = manifestHash,
             Version = manifest.Version,
             ManifestSha256 = manifestHash,
             AppliedAtUtc = DateTimeOffset.UtcNow,
@@ -1127,6 +1129,7 @@ internal sealed partial class UpdateEngine
         UpdateManifest manifest,
         CancellationToken cancellationToken)
     {
+        var exact = new List<(ManifestFile File, string Target)>();
         foreach (ManifestFile file in manifest.Files)
         {
             if (HistoricalManifestPolicy.IsPlayerOwned(manifest, file) || PathSafety.IsOptionalPlayerMod(file.Path)) continue;
@@ -1140,6 +1143,14 @@ internal sealed partial class UpdateEngine
             // 1.2.22: a mod lite keeps as <jar>.disabled with the exact signed bytes is installed, just switched off.
             if (await IsSatisfiedByDisabledCopyAsync(file, cancellationToken)) continue;
             if (IsOutForTrueVulkan(file.Path)) continue; // 1.2.24: in the store while true Vulkan is laid
+            exact.Add((file, target));
+        }
+        IReadOnlyDictionary<string, string> hashes = await HashInstalledAsync(exact,
+            read => Report(UpdatePhase.Applying, "Checking the new version", 0, 0, read, exact.Count), cancellationToken); // 1.2.30
+        foreach ((ManifestFile file, string target) in exact)
+        {
+            if (new FileInfo(target) is { Exists: true } info && info.Length == file.Size
+                && hashes.TryGetValue(target, out string? hash) && PathSafety.IsExpectedHash(hash, file.Sha256)) continue;
             await ValidateExactTargetAsync(target, file, "Adopted managed file changed before commit", cancellationToken);
         }
         foreach (string path in manifest.DeletePaths.Concat(manifest.DeletedFiles.Select(file => file.Path)))

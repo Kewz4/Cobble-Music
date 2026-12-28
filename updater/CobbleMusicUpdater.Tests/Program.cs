@@ -22,6 +22,20 @@ internal static partial class Program
         try
         {
             Directory.CreateDirectory(tempRoot);
+            if (args.Length == 0) {
+                var dir = Path.Combine(tempRoot, "first");
+                var file = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "cobble-music-updater")).FullName, "lane.txt");
+                Equal(false, ReleaseClient.WantsFirst(dir), "absent");
+                foreach (string s in new[] { "", "FIRST", "first ", "first\nx", "first\n\n\n", "\uFEFFfirst", "first", "first\n", "first\r\n" }) {
+                    File.WriteAllText(file, s);
+                    Equal(s is "first" or "first\n" or "first\r\n", ReleaseClient.WantsFirst(dir), "lane bytes");
+                }
+                Equal(true, ReleaseClient.PreferFirst("1.0.100", ["1.0.99"], ""), "first newer");
+                Equal(false, ReleaseClient.PreferFirst("1.0.100", ["1.0.100"], "1.0.100"), "public tie");
+                Equal(false, ReleaseClient.PreferFirst("1.0.100", ["1.0.101"], ""), "public newer");
+                Equal(false, ReleaseClient.PreferFirst("1.0.100", ["1.0.99"], "1.0.101"), "held");
+                Console.WriteLine("First lane selection passed.");
+            }
             if (args.Length == 1 && args[0] == "--prism-update-tests")
             {
                 await PrismUpdateTests.RunAsync(Path.Combine(tempRoot, "prism-update")); // 1.2.29, only these
@@ -78,6 +92,11 @@ internal static partial class Program
                 await TestRendererSetsAsync(Path.Combine(tempRoot, "renderer-sets"));
                 return 0;
             }
+            if (args.Length == 1 && args[0] == "--ranges")
+            {
+                await TestPayloadRangesAsync(Path.Combine(tempRoot, "ranges")); // 1.2.30, only these
+                return 0;
+            }
             if (args.Length == 2 && args[0] == "--sourcing-regression")
             {
                 TestPublishedFreshInstallSourcing(args[1]);
@@ -124,6 +143,7 @@ internal static partial class Program
             await TestPerformanceModeAsync(Path.Combine(tempRoot, "performance-mode")); // 1.2.22 lite mode (PerformanceModeTests.cs)
             await TestPerformanceQuestionAsync(Path.Combine(tempRoot, "performance-question")); // 1.2.26 (PerformanceQuestionTests.cs)
             await TestRendererSetsAsync(Path.Combine(tempRoot, "renderer-sets")); // 1.2.24 true Vulkan (RendererSetTests.cs)
+            await TestPayloadRangesAsync(Path.Combine(tempRoot, "ranges")); // 1.2.30 (RangeTests.cs)
             await TestJournalCommitBoundaryAsync(Path.Combine(tempRoot, "journal"));
             await TestCrossVolumeTransactionRecoveryAsync(Path.Combine(tempRoot, "cross-volume"));
             await LockV2Tests.RunAsync(Path.Combine(tempRoot, "lock-v2")); // [lock-v2]
@@ -1072,6 +1092,7 @@ internal static partial class Program
     private static async Task TestCatalogConvergenceAsync(string root)
     {
         using var signer = new ConvergenceTestSigner();
+        await FirstLifecycle(Path.Combine(root, "lane-cycle"), signer);
         await TestCatalogRepairAndDuplicateQuarantineAsync(Path.Combine(root, "repair"), signer);
         await TestCatalogPreviousPayloadOriginAsync(Path.Combine(root, "previous-origin"), signer);
         await TestCatalogRuntimeMutableConfigCommitAsync(Path.Combine(root, "runtime-mutable"), signer);
@@ -1080,6 +1101,38 @@ internal static partial class Program
         await TestCatalogManagedAxiomPreservedAsync(Path.Combine(root, "removed-axiom"), signer, removed: true);
         await TestCatalogOfficialProfilesAsync(Path.Combine(root, "fresh-profiles"), signer, upgrade: false);
         await TestCatalogOfficialProfilesAsync(Path.Combine(root, "upgrade-profiles"), signer, upgrade: true);
+    }
+
+    private static async Task FirstLifecycle(string root, ConvergenceTestSigner signer)
+    {
+        var paths = Paths(root);
+        Directory.CreateDirectory(paths.MinecraftDirectory);
+        const string path = "mods/first.jar";
+        async Task<RemoteRelease> Release(string version) {
+            byte[] bytes = ConvergenceFabricJar("lane", version);
+            return await CreateSignedConvergenceReleaseAsync(paths, new UpdateManifest {
+                SchemaVersion = 1, Version = version, Files = [ConvergenceFile(path, bytes)]
+            }, new() { [path] = bytes }, signer);
+        }
+        var stable = await Release("1.0.99");
+        var first = await Release("1.0.100");
+        first.Release.Prerelease = true;
+        async Task Run(params RemoteRelease[] catalog) {
+            var engine = new UpdateEngine(paths, Configuration(), Console.WriteLine, verifiedCatalog: catalog);
+            await engine.CheckAndUpdateAsync([], false, NoCancellation);
+        }
+        await Run(stable, first);
+        Equal(true, LocalStateStore.LoadState(paths).InstalledFirst, "first installed");
+        await Run(stable);
+        Equal("1.0.100", LocalStateStore.LoadState(paths).Version, "hold ahead");
+        first.Release.Prerelease = false;
+        var stamp = File.GetLastWriteTimeUtc(Path.Combine(paths.MinecraftDirectory, path));
+        await Run(stable, first);
+        Equal(stamp, File.GetLastWriteTimeUtc(Path.Combine(paths.MinecraftDirectory, path)), "promotion leaves bytes alone");
+        await Run(stable, first, await Release("1.0.101"));
+        Equal("1.0.101", LocalStateStore.LoadState(paths).Version, "public advances");
+        Equal(false, LocalStateStore.LoadState(paths).InstalledFirst, "public installed");
+        Console.WriteLine("First lane lifecycle passed.");
     }
 
     private static async Task TestCatalogRepairAndDuplicateQuarantineAsync(string root, ConvergenceTestSigner signer)

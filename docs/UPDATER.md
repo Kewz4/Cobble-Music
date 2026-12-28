@@ -443,6 +443,68 @@ writes and signs `updater/channel/prism.json` and `prism.sig`; commit both to
 `main`. It is a document of its own because older updaters and the pinned
 bootstrap read `stable.json` and `next.json` strictly.
 
+## Only the needed bytes (1.2.30)
+
+The payload of a release is one zip of about 90 MB: besides the few files that
+changed it carries the optional mod, all first-install defaults and true
+Vulkan's jars. Up to 1.2.29 a player downloaded all of it for one changed file,
+and once per missed release: 1.0.103 to 1.0.112 was 816 MB for 66 MB of files.
+
+- The zip's own list (its last bytes) is read with one HTTP Range request per
+  release, all releases at once; then only the stretches with the needed files.
+- **Nothing read this way is trusted.** A stretch cannot be compared with the
+  signed hash of a whole part, so every file is compared with its own signed
+  size and SHA-256 before it is used, and never more than that size is unpacked.
+- **Anything unusual** (a server without ranges, another length, a list that is
+  not a plain zip list, a wrong byte) ends it for that release, and its whole
+  parts are downloaded as before.
+- It is not used when half of a payload or more is needed (a first install), nor
+  below 8 MB. The package then stays on the disk as before; otherwise nothing
+  of it does.
+- `updater.log`: "Sourcing plan: ...; 63.7 MiB to download", "Getting only what
+  is needed of 1.0.111: 1 files, 26,255 of 116,476 KiB".
+
+Code: `PayloadList.cs`, `UpdateEngine.Ranges.cs`, `ReleaseClient.DownloadStretchAsync`;
+tests: `RangeTests.cs` (`CobbleMusicUpdater.Tests --ranges`).
+
+## How long a start is held (1.2.30)
+
+Measured on a six-core laptop processor without SHA instructions, nothing to
+update: 48 s with 1.2.29, 9 s with 1.2.30.
+
+- **Only the newest release's list** is read when that release is installed and
+  its files were compared with the lists of all published releases once
+  (`fullyCheckedManifest` in `state.json`). Before, every start read and verified
+  every release ever published, twice; that grew with every release. A missing or
+  damaged file, a leftover or a player on the first lane takes the whole way.
+- **Files are compared side by side**, the largest first, on up to six cores. A
+  drive that says it has to seek, or does not say, keeps one reader.
+- **The two music packs** (4.8 of 7.6 GB) are compared by content when their size
+  or date changed, and otherwise once a week (`large-files.json` beside the
+  cache). Every mod and every other file is compared at every start.
+
+## One player first (1.2.30)
+
+A small fix can go to the one player with the fault before everybody gets it.
+`minecraft/cobble-music-updater/lane.txt` with the single word `first` (the
+server's switch writes it, nobody types it) makes this game's updater look at
+one more release: the prerelease with the tag `modpack-first`.
+
+- **Without the file** nothing more is asked and nothing changes. A prerelease
+  is never "latest", and the public list only knows tags `modpack-v...`.
+- **With it** the signed version there is taken when it is newer than every
+  public one and not older than the installed one. It is checked like any other:
+  the same key, the same manifest rules, the version tag inside the signature.
+- **It cannot be fetched or checked, or preparing it fails:** the public version,
+  as for everybody.
+- **The version is good:** the same signed files are published under their normal
+  tag. The player's folder is already right; no file is written again.
+- **It is not good:** the prerelease is deleted. The game stays where it is and
+  goes on with the next public version, which therefore needs a higher number.
+  `cobble-music-updater/state.json` says `installedFirst` meanwhile.
+
+The team's commands: `release.py first`, `promote` and `drop` in the handoff hub.
+
 ## Why releases are chunked
 
 GitHub limits individual Release assets to under 2 GiB. The current Reactive

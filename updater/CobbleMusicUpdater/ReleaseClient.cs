@@ -85,7 +85,7 @@ internal sealed class ReleaseClient : IDisposable
         Volatile.Write(ref _checkDeadline, Deadline.After(Policy.ReleaseCheckBudget));
         try
         {
-            List<GitHubRelease> releases = await ListModpackReleasesAsync(configuration, budget.Token);
+            List<GitHubRelease> releases = Interlocked.Exchange(ref _listed, null) ?? await ListModpackReleasesAsync(configuration, budget.Token);
             if (releases.Count == 0)
             {
                 return [];
@@ -94,7 +94,7 @@ internal sealed class ReleaseClient : IDisposable
             // Manifests carry the delta base hash, so a chain cannot be selected
             // safely from tags alone. Verify every candidate first, with bounded
             // parallelism to avoid serial release latency or API bursts.
-            using var throttle = new SemaphoreSlim(4);
+            using var throttle = new SemaphoreSlim(Math.Clamp(Environment.ProcessorCount / 2, 4, 8));
             Task<ReleaseOutcome>[] tasks = releases
                 .Select(release => VerifyReleaseOutcomeAsync(release, configuration, throttle, budget.Token, cancellationToken))
                 .ToArray();
@@ -103,6 +103,39 @@ internal sealed class ReleaseClient : IDisposable
             VerifiedReleases = verified;
             MetadataCache?.Prune(releases.Select(release => release.Id), Log);
             return BuildSequentialChain(verified, installedState);
+        }
+        catch (OperationCanceledException exception) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw BudgetExpired(exception);
+        }
+        finally
+        {
+            Volatile.Write(ref _checkDeadline, 0L);
+        }
+    }
+
+    // What the last look at GitHub listed, for one use.
+    private List<GitHubRelease>? _listed;
+
+    // 1.2.30: nearly every start has the newest release installed and nothing to do. Then its own signed list is enough, not those of all the
+    // releases before it (110 of them held every start for eleven seconds, and there are more every day). True: VerifiedReleases is that one
+    // release, verified like every other. False: GetUpdateChainAsync comes next and uses the same listing.
+    internal async Task<bool> IsNewestInstalledAsync(UpdaterConfiguration configuration, InstalledState state, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrEmpty(state.Version) || state.FullyCheckedManifest is null || !PathSafety.IsExpectedHash(state.FullyCheckedManifest, state.ManifestSha256)) return false;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(Policy.ReleaseCheckBudget);
+        Volatile.Write(ref _checkDeadline, Deadline.After(Policy.ReleaseCheckBudget));
+        try
+        {
+            List<GitHubRelease> releases = await ListModpackReleasesAsync(configuration, budget.Token);
+            _listed = releases;
+            GitHubRelease? newest = releases.MaxBy(TagVersion);
+            if (newest is null || !string.Equals(newest.TagName, "modpack-v" + state.Version, StringComparison.OrdinalIgnoreCase)) return false;
+            RemoteRelease? verified = await VerifyReleaseAsync(newest, configuration, budget.Token);
+            if (verified is null || !PathSafety.IsExpectedHash(verified.ManifestSha256, state.ManifestSha256)) return false;
+            VerifiedReleases = [verified];
+            return true;
         }
         catch (OperationCanceledException exception) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -437,6 +470,72 @@ internal sealed class ReleaseClient : IDisposable
         }
     }
 
+    // 1.2.30: one stretch of a payload part (UpdateEngine.Ranges.cs), appended to the destination. Retried like a whole part and continued
+    // where it stopped. Only an exact 206 counts; a server that sends the whole file instead ends it before a byte of it is read.
+    public Task DownloadStretchAsync(
+        Uri source,
+        long from,
+        long count,
+        long partSize,
+        Stream destination,
+        Action<int>? received,
+        CancellationToken cancellationToken)
+    {
+        const string what = "Download of a piece of the update";
+        long end = destination.Position + count;
+        return ResilientIo.WithRetriesAsync(
+            Policy,
+            what,
+            async attemptToken =>
+            {
+                long left = end - destination.Position;
+                if (left == 0) return true;
+                long first = from + count - left, last = from + count - 1;
+                using var request = new HttpRequestMessage(HttpMethod.Get, source);
+                request.Headers.Range = new RangeHeaderValue(first, last);
+                using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, attemptToken);
+                HttpResponses.EnsureSuccess(response, what);
+                ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;
+                if (response.StatusCode != HttpStatusCode.PartialContent
+                    || range is null
+                    || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+                    || range.From != first
+                    || range.To != last
+                    || range.Length != partSize
+                    || (response.Content.Headers.ContentLength is long length && length != left))
+                {
+                    throw new InvalidDataException("the server does not send a piece of a file");
+                }
+
+                await using Stream input = await response.Content.ReadAsStreamAsync(attemptToken);
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(256 * 1024);
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(attemptToken);
+                try
+                {
+                    int read;
+                    while ((read = await ResilientIo.ReadAsync(input, buffer.AsMemory(), idle, Policy.PayloadIdleTimeout, attemptToken)) > 0)
+                    {
+                        if (read > end - destination.Position) throw new InvalidDataException("the server sends more than it was asked for");
+                        await destination.WriteAsync(buffer.AsMemory(0, read), attemptToken);
+                        received?.Invoke(read);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+                if (destination.Position != end)
+                {
+                    throw new TruncatedDownloadException($"{what} ended early with {end - destination.Position:N0} of {left:N0} bytes missing.");
+                }
+                return true;
+            },
+            Log,
+            RetryNotice,
+            remainingBudget: null,
+            cancellationToken);
+    }
+
     private static bool ValidateDownloadResponse(HttpResponseMessage response, long existingSize, long expectedSize)
     {
         if (response.StatusCode == HttpStatusCode.PartialContent)
@@ -728,9 +827,57 @@ internal sealed class ReleaseClient : IDisposable
         return new RemoteRelease(release, manifestBytes!, signatureBytes!, urls, manifest, manifestHash);
     }
 
+    internal const string FirstTag = "modpack-first";
+
+    internal static bool WantsFirst(string minecraft)
+    {
+        try
+        {
+            string path = Path.Combine(minecraft, "cobble-music-updater", "lane.txt");
+            PathSafety.AssertNoReparsePointsOnTargetPath(minecraft, path);
+            using var file = File.OpenRead(path);
+            Span<byte> b = stackalloc byte[8];
+            var value = b[..file.ReadAtLeast(b, 8, throwOnEndOfStream: false)];
+            return value.SequenceEqual("first"u8) || value.SequenceEqual("first\n"u8) || value.SequenceEqual("first\r\n"u8);
+        }
+        catch (Exception) { return false; }
+    }
+
+    internal static bool PreferFirst(string version, IEnumerable<string> published, string local) =>
+        published.All(p => Version.Parse(version) > Version.Parse(p))
+        && (!VersionPolicy.TryParseCanonical(local, out Version? installed) || Version.Parse(version) >= installed);
+
+    internal async Task IncludeFirstAsync(UpdaterPaths paths, UpdaterConfiguration config, InstalledState state, CancellationToken token)
+    {
+        if (!WantsFirst(paths.MinecraftDirectory)) return;
+        var cache = MetadataCache;
+        try
+        {
+            // A rotating release ID is never a cache key. The public catalog is complete at this point.
+            MetadataCache = null;
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            budget.CancelAfter(TimeSpan.FromSeconds(20));
+            var bytes = await GetApiBytesAsync($"https://api.github.com/repos/{config.Repository}/releases/tags/{FirstTag}",
+                "optional first release", true, budget.Token);
+            if (bytes is null) return;
+            var alias = JsonSerializer.Deserialize<GitHubRelease>(bytes, _jsonOptions);
+            if (alias is not { Draft: false, Prerelease: true, TagName: FirstTag }) return;
+            var candidate = await VerifyReleaseAsync(alias, config, budget.Token);
+            if (candidate is null || !PreferFirst(candidate.Manifest.Version, VerifiedReleases.Select(r => r.Manifest.Version), state.Version)) return;
+            VerifiedReleases = [.. VerifiedReleases, candidate];
+        }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            Log($"Optional first release unavailable ({error.GetType().Name}). Keeping public catalog.");
+        }
+        finally { MetadataCache = cache; }
+    }
+
     private static UpdateManifest VerifyReleaseMetadata(byte[] manifestBytes, byte[] signatureBytes, GitHubRelease release)
     {
         UpdateManifest manifest = ManifestParser.VerifyAndParse(manifestBytes, signatureBytes);
+        // Only the opt-in endpoint admits this transport alias. Keep the canonical signed tag for convergence.
+        if (release is { Draft: false, Prerelease: true, TagName: FirstTag }) release.TagName = manifest.ReleaseTag;
         if (!string.Equals(manifest.ReleaseTag, release.TagName, StringComparison.Ordinal))
         {
             throw new InvalidDataException("Signed manifest release tag does not match the GitHub release that carried it.");
